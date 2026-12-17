@@ -1,4 +1,8 @@
 //! Manual Chromium/HTTP test harness for the framework-neutral WebChat provider.
+#[allow(dead_code)]
+#[path = "../agent_harness_fixture/main.rs"]
+mod agent_fixture;
+mod bench;
 mod loopback;
 
 use soulsteads_chat::{
@@ -15,11 +19,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
     let show_fixture_tools = std::env::var_os("WEB_CHAT_FIXTURE_TOOLS").is_some();
     let (chat, mut inbox) = WebChat::new("local-demo")?;
-    let router = loopback::loopback_router(&chat, address)?;
+    let bench = bench::Bench::default();
+    let router = loopback::loopback_router(&chat, address, bench.clone())?;
 
     // This fixture does not run any tools, call an agent, or access the network.
     tokio::spawn(async move {
         while let Some(message) = inbox.recv().await {
+            if bench.handle(&chat, &message).await {
+                continue;
+            }
             if message.attachment().is_some() {
                 // The fixture returns the bytes; it neither opens nor executes them.
                 let result = async {

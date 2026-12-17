@@ -10,9 +10,27 @@
 <body>
   <main>
     <header>
-      <h1>Soulsteads Chat</h1>
-      <p>Local browser test fixture. Messages are kept in memory.</p>
+      <h1>Soulsteads Chat test bench</h1>
+      <p>Local only. The deterministic ACP fixture feeds a real WebChat provider. No model, shell tools, hosted workspace, or live accounts are used.</p>
     </header>
+    <section id="scenario-panel" aria-labelledby="scenario-heading">
+      <h2 id="scenario-heading">Run an agent scenario</h2>
+      <form id="scenario-form">
+        <label for="scenario">Scenario</label>
+        <select id="scenario">
+          <option value="happy">Formatting</option>
+          <option value="parallel">Parallel tools</option>
+          <option value="tool_failed">Failed tool</option>
+          <option value="long">Long streaming reply</option>
+          <option value="rpc_error">Agent RPC error</option>
+          <option value="disconnect">Agent disconnect</option>
+        </select>
+        <button type="submit">Run scenario</button>
+      </form>
+      <p id="scenario-status" role="status">No scenario run yet.</p>
+      <ul id="scenario-checks" aria-label="Scenario evidence" hidden></ul>
+      <p id="scenario-error" role="alert" hidden></p>
+    </section>
     <p id="gap" role="status" hidden>Earlier messages are no longer available.</p>
     <section id="transcript" aria-label="Conversation" aria-live="polite"></section>
     <p id="typing" role="status" hidden>The agent is typing…</p>
