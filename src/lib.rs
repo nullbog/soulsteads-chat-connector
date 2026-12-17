@@ -3,13 +3,18 @@
 #![forbid(unsafe_code)]
 use std::future::Future;
 
-#[cfg(any(feature = "slack", feature = "telegram"))]
+#[cfg(feature = "discord")]
+pub mod discord;
+#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
 mod http;
 #[cfg(feature = "slack")]
 pub mod slack;
 #[cfg(feature = "telegram")]
 pub mod telegram;
-#[cfg(all(test, any(feature = "slack", feature = "telegram")))]
+#[cfg(all(
+    test,
+    any(feature = "discord", feature = "slack", feature = "telegram")
+))]
 mod test_support;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +22,7 @@ mod test_support;
 pub enum Provider {
     Telegram,
     Slack,
+    Discord,
 }
 
 /// A human-authored text event, with its original reply destination attached.
@@ -30,13 +36,19 @@ pub struct Message {
     conversation_id: String,
     thread_id: Option<String>,
     text: String,
-    #[cfg(any(feature = "slack", feature = "telegram"))]
+    #[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
     destination: Destination,
 }
 
-#[cfg(any(feature = "slack", feature = "telegram"))]
+#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
 #[derive(Clone, Debug)]
 enum Destination {
+    #[cfg(feature = "discord")]
+    Discord {
+        bot: String,
+        channel: String,
+        message: String,
+    },
     #[cfg(feature = "telegram")]
     Telegram {
         bot: String,
@@ -97,6 +109,12 @@ pub enum Error {
     Transport,
     #[error("provider rejected the request (HTTP {0})")]
     Rejected(u16),
+    #[error("Discord Gateway connection ended (close code: {0:?})")]
+    GatewayClosed(Option<u16>),
+    #[error("Discord Gateway heartbeat or startup timed out")]
+    GatewayTimeout,
+    #[error("Discord Gateway message queue is full; reconnect explicitly")]
+    GatewayBackpressure,
     #[error("provider returned an unsuccessful result")]
     ProviderRejected,
     #[error("provider rate limited the request")]
@@ -113,7 +131,7 @@ pub trait Reply {
     ) -> impl Future<Output = Result<Receipt, Error>> + Send;
 }
 
-#[cfg(any(feature = "slack", feature = "telegram"))]
+#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
 fn check_text(text: &str, limit: usize) -> Result<(), Error> {
     if text.trim().is_empty() || text.encode_utf16().count() > limit {
         return Err(Error::TextLimit);
