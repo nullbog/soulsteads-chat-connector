@@ -16,6 +16,7 @@ conversation. No agent runtime or other Soulsteads service is required.
 | Mattermost | Bot WebSocket | Original channel and thread | [Mattermost](docs/MATTERMOST.md) |
 | Matrix | Incremental sync in joined, unencrypted rooms | Original event and thread | [Matrix](docs/MATRIX.md) |
 | WhatsApp | Signed Business Cloud API webhook | Quoted reply to the original one-to-one contact | [WhatsApp Business](docs/WHATSAPP.md) |
+| Web chat | Optional in-process browser transport | Original app-owned conversation | [Web chat](docs/WEB.md) |
 
 ## Try it
 

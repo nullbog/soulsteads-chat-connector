@@ -24,7 +24,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-soulsteads-chat = { path = "../crate", default-features = false, features = ["telegram", "slack", "discord", "mattermost", "matrix", "whatsapp"] }
+soulsteads-chat = { path = "../crate", default-features = false, features = ["telegram", "slack", "discord", "mattermost", "matrix", "whatsapp", "web"] }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync"] }
 
@@ -35,7 +35,7 @@ serde_json = "1"
 sha2 = "0.10"
 TOML
 
-for provider in telegram telegram_deferred slack discord mattermost matrix whatsapp; do
+for provider in telegram telegram_deferred slack discord mattermost matrix whatsapp web_chat; do
     cp "$crate/examples/$provider.rs" "$consumer/src/bin/$provider.rs"
 done
 cp "$crate/tests/multi_provider.rs" "$consumer/tests/"

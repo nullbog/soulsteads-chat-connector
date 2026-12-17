@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soulsteads Chat · Local demo</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Soulsteads Chat</h1>
+      <p>Local browser demo. Messages are kept in memory.</p>
+    </header>
+    <p id="gap" role="status" hidden>Earlier messages are no longer available.</p>
+    <section id="transcript" aria-label="Conversation" aria-live="polite"></section>
+    <p id="typing" role="status" hidden>The agent is typing…</p>
+    <form id="composer">
+      <label for="message">Message</label>
+      <textarea id="message" rows="3" maxlength="4096" required></textarea>
+      <button type="submit">Send</button>
+    </form>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

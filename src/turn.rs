@@ -7,6 +7,7 @@ use crate::{
 
 const ROWS_PER_PAGE: usize = 4;
 const MAX_CALLS: usize = 64;
+const MAX_BUFFERED_REPLY: usize = 8192;
 
 /// A provider reply that this crate posted, bound to the incoming event.
 /// The provider message ID is available for logs and reconciliation, but a
@@ -50,6 +51,7 @@ impl PostedReply {
     feature = "discord",
     feature = "mattermost",
     feature = "matrix",
+    feature = "web",
 ))]
 fn same_installation(a: &Message, b: &Message) -> bool {
     use crate::Destination::*;
@@ -79,6 +81,8 @@ fn same_installation(a: &Message, b: &Message) -> bool {
         ) => a == b && x == y,
         #[cfg(feature = "matrix")]
         (Matrix { connector: a, .. }, Matrix { connector: b, .. }) => std::sync::Arc::ptr_eq(a, b),
+        #[cfg(feature = "web")]
+        (Web { session: a }, Web { session: b }) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -89,6 +93,7 @@ fn same_installation(a: &Message, b: &Message) -> bool {
     feature = "discord",
     feature = "mattermost",
     feature = "matrix",
+    feature = "web",
 )))]
 fn same_installation(_a: &Message, _b: &Message) -> bool {
     false
@@ -151,6 +156,9 @@ impl<'a> ToolUpdate<'a> {
 pub enum AgentEvent<'a> {
     Typing,
     Tool(ToolUpdate<'a>),
+    /// Buffer agent output. Web chat updates one provisional reply in place;
+    /// the other connectors wait for the final reply.
+    TextDelta(&'a str),
     Final(&'a str),
     Interrupted,
 }
@@ -161,6 +169,7 @@ pub enum TurnDelivery {
     Typing(TypingOutcome),
     /// An unchanged, pending-on-no-edit, or fully delivered update.
     Activity,
+    TextBuffered,
     Finished {
         reply: Option<Receipt>,
         /// A failed activity post does not prevent a final reply.
@@ -204,6 +213,10 @@ pub struct Turn<'a> {
     rows: Vec<Option<String>>,
     calls: Vec<Call>,
     pages: Vec<Page>,
+    output: String,
+    output_units: usize,
+    #[cfg(feature = "web")]
+    stream: Page,
     finished: bool,
 }
 
@@ -216,6 +229,10 @@ impl<'a> Turn<'a> {
             rows: Vec::new(),
             calls: Vec::new(),
             pages: Vec::new(),
+            output: String::new(),
+            output_units: 0,
+            #[cfg(feature = "web")]
+            stream: Page::default(),
             finished: false,
         }
     }
@@ -237,6 +254,27 @@ impl<'a> Turn<'a> {
                     self.publish(page).await?;
                 }
                 Ok(TurnDelivery::Activity)
+            }
+            AgentEvent::TextDelta(chunk) => {
+                let available = MAX_BUFFERED_REPLY - self.output_units;
+                let units = chunk.encode_utf16().take(available + 1).count();
+                if units > available {
+                    return Err(Error::TextLimit);
+                }
+                self.output_units += units;
+                self.output.push_str(chunk);
+                #[cfg(feature = "web")]
+                if self.origin.provider() == crate::Provider::Web && !self.output.trim().is_empty()
+                {
+                    deliver_page(
+                        self.chat,
+                        self.origin,
+                        &mut self.stream,
+                        format::render(crate::Provider::Web, &self.output),
+                    )
+                    .await?;
+                }
+                Ok(TurnDelivery::TextBuffered)
             }
             AgentEvent::Final(text) => self.finish(Some(text)).await,
             AgentEvent::Interrupted => self.finish(None).await,
@@ -382,23 +420,7 @@ impl<'a> Turn<'a> {
         if body.body().encode_utf16().take(2001).count() > 2000 {
             body = self.render_page(index, false);
         }
-        let page = &mut self.pages[index];
-        if matches!(page.state, DeliveryState::Uncertain) || page.last.as_ref() == Some(&body) {
-            return Ok(());
-        }
-        let before = std::mem::replace(&mut page.state, DeliveryState::Uncertain);
-        let posted = match before {
-            DeliveryState::New => self.chat.post_tool_page(self.origin, &body).await?,
-            DeliveryState::Confirmed(posted) => {
-                self.chat
-                    .replace_tool_page(self.origin, &posted, &body)
-                    .await?;
-                posted
-            }
-            DeliveryState::Uncertain => return Ok(()),
-        };
-        page.state = DeliveryState::Confirmed(posted);
-        page.last = Some(body);
+        deliver_page(self.chat, self.origin, &mut self.pages[index], body).await?;
         Ok(())
     }
 
@@ -416,15 +438,79 @@ impl<'a> Turn<'a> {
                 first_error.get_or_insert(error);
             }
         }
+        let output = std::mem::take(&mut self.output);
         let reply = match reply {
-            Some(text) => Some(self.chat.respond(self.origin, text).await?),
-            None => None,
+            Some(text) => {
+                let text = if text.trim().is_empty() {
+                    output.as_str()
+                } else {
+                    text
+                };
+                #[cfg(feature = "web")]
+                if self.origin.provider() == crate::Provider::Web
+                    && !matches!(self.stream.state, DeliveryState::New)
+                {
+                    let formatted = format::render(crate::Provider::Web, text);
+                    let receipt = deliver_page(self.chat, self.origin, &mut self.stream, formatted)
+                        .await?
+                        .ok_or(Error::Transport)?;
+                    return Ok(TurnDelivery::Finished {
+                        reply: Some(receipt),
+                        activity_error: first_error,
+                    });
+                }
+                Some(self.chat.respond(self.origin, text).await?)
+            }
+            None => {
+                #[cfg(feature = "web")]
+                if self.origin.provider() == crate::Provider::Web
+                    && matches!(self.stream.state, DeliveryState::Confirmed(_))
+                {
+                    let partial = format!("{}\n\n*Interrupted*", output.trim_end());
+                    let formatted = format::render(crate::Provider::Web, &partial);
+                    if let Err(error) =
+                        deliver_page(self.chat, self.origin, &mut self.stream, formatted).await
+                    {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                None
+            }
         };
         Ok(TurnDelivery::Finished {
             reply,
             activity_error: first_error,
         })
     }
+}
+
+async fn deliver_page(
+    chat: &dyn Chat,
+    origin: &Message,
+    page: &mut Page,
+    body: FormattedText,
+) -> Result<Option<Receipt>, Error> {
+    if matches!(page.state, DeliveryState::Uncertain) {
+        return Ok(None);
+    }
+    if page.last.as_ref() == Some(&body)
+        && let DeliveryState::Confirmed(posted) = &page.state
+    {
+        return Ok(Some(posted.receipt.clone()));
+    }
+    let before = std::mem::replace(&mut page.state, DeliveryState::Uncertain);
+    let posted = match before {
+        DeliveryState::New => chat.post_tool_page(origin, &body).await?,
+        DeliveryState::Confirmed(posted) => {
+            chat.replace_tool_page(origin, &posted, &body).await?;
+            posted
+        }
+        DeliveryState::Uncertain => return Ok(None),
+    };
+    let receipt = posted.receipt.clone();
+    page.state = DeliveryState::Confirmed(posted);
+    page.last = Some(body);
+    Ok(Some(receipt))
 }
 
 fn settled(status: ToolStatus) -> bool {
