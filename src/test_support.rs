@@ -33,6 +33,8 @@ pub(crate) fn server(responses: Vec<(u16, &'static str, String)>) -> (String, Re
                     Err(e) => panic!("expected a request: {e}"),
                 }
             };
+            // Accepted sockets may inherit the listener's nonblocking mode.
+            client.set_nonblocking(false).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
