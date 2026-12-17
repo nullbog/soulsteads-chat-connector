@@ -5,6 +5,7 @@ use std::future::Future;
 
 pub mod access;
 mod attachment;
+pub mod commands;
 pub use attachment::{Attachment, AttachmentInfo, MAX_ATTACHMENT_BYTES};
 #[cfg(feature = "formatting")]
 pub use attachment::{AttachmentChat, AttachmentFuture};
