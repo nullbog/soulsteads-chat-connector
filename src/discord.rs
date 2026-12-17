@@ -2,7 +2,13 @@
 use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -44,6 +50,7 @@ pub struct Discord {
     token: String,
     client: reqwest::Client,
     api: String,
+    connection_identity: Arc<()>,
 }
 
 impl Discord {
@@ -66,67 +73,169 @@ impl Discord {
             token,
             client: http::client(IO_TIMEOUT)?,
             api: API.into(),
+            connection_identity: Arc::new(()),
         })
     }
 
-    /// Open one unsharded Gateway connection. The driver handles heartbeats
-    /// while the caller works. No automatic reconnect, resume, or replay.
+    /// Open a new, unsharded Gateway session. This does not recover missed
+    /// events from a previous session. The driver handles heartbeats.
     pub async fn connect(&self, scope: Scope) -> Result<Gateway, Error> {
         self.connect_to(GATEWAY, scope).await
     }
 
     async fn connect_to(&self, endpoint: &str, scope: Scope) -> Result<Gateway, Error> {
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(FRAME_LIMIT))
-            .max_frame_size(Some(FRAME_LIMIT));
-        let (mut socket, _) = tokio::time::timeout(
-            IO_TIMEOUT,
-            connect_async_with_config(endpoint, Some(config), false),
-        )
-        .await
-        .map_err(|_| Error::GatewayTimeout)?
-        .map_err(|_| Error::Transport)?;
-        let hello = tokio::time::timeout(IO_TIMEOUT, receive(&mut socket))
-            .await
-            .map_err(|_| Error::GatewayTimeout)??;
-        let interval = hello["d"]["heartbeat_interval"]
-            .as_u64()
-            .filter(|ms| (1..=300_000).contains(ms))
-            .ok_or(Error::Payload)?;
-        if hello["op"] != 10 {
-            return Err(Error::Payload);
+        let (mut socket, interval) = open(endpoint).await?;
+        transmit(&mut socket, json!({
+            "op": 2, "d": {"token": self.token, "intents": scope.intents(),
+            "properties": {"os": std::env::consts::OS, "browser": "soulsteads-chat", "device": "soulsteads-chat"}}
+        })).await?;
+        Ok(self.start_driver(socket, scope, interval, None))
+    }
+
+    /// Try to resume with a ticket obtained after draining a disconnected
+    /// Gateway. The ticket is tied to this exact connector. Successful dispatch
+    /// of RESUME consumes it; failed connection/handshake leaves it available.
+    /// Does not fall back to a fresh Identify or retry REST sends.
+    pub async fn resume(&self, ticket: &mut ResumeTicket) -> Result<Gateway, Error> {
+        self.resume_to(ticket, None).await
+    }
+
+    async fn resume_to(
+        &self,
+        ticket: &mut ResumeTicket,
+        endpoint_override: Option<&str>,
+    ) -> Result<Gateway, Error> {
+        if !Arc::ptr_eq(&self.connection_identity, &ticket.connection_identity) {
+            return Err(Error::WrongDestination);
         }
+        let checkpoint = ticket.checkpoint.as_ref().ok_or(Error::Configuration)?;
+        let endpoint = endpoint_override.unwrap_or(&checkpoint.endpoint);
+        let (mut socket, interval) = open(endpoint).await?;
         transmit(
             &mut socket,
-            json!({
-                "op": 2,
-                "d": {
-                    "token": self.token,
-                    "intents": scope.intents(),
-                    "properties": {"os": std::env::consts::OS, "browser": "soulsteads-chat", "device": "soulsteads-chat"}
-                }
-            }),
+            json!({"op": 6, "d": {
+                "token": self.token, "session_id": checkpoint.session_id, "seq": checkpoint.sequence
+            }}),
         )
         .await?;
+        Ok(self.start_driver(socket, ticket.scope, interval, ticket.checkpoint.take()))
+    }
+
+    fn start_driver(
+        &self,
+        socket: Socket,
+        scope: Scope,
+        interval: u64,
+        checkpoint: Option<Checkpoint>,
+    ) -> Gateway {
         let (events, inbox) = mpsc::channel(QUEUE_CAPACITY);
-        let driver = tokio::spawn(drive(socket, self.bot_id.clone(), scope, interval, events));
-        Ok(Gateway {
+        let attempted_resume = checkpoint.is_some();
+        let resumed = Arc::new(AtomicBool::new(false));
+        let driver_resumed = resumed.clone();
+        let bot_id = self.bot_id.clone();
+        let driver = tokio::spawn(async move {
+            let mut checkpoint = checkpoint;
+            let error = drive(
+                socket,
+                &bot_id,
+                scope,
+                interval,
+                events,
+                &mut checkpoint,
+                &driver_resumed,
+            )
+            .await
+            .err()
+            .unwrap_or(Error::GatewayClosed(None));
+            (error, checkpoint)
+        });
+        Gateway {
             inbox,
             driver: Some(driver),
-        })
+            recovery: None,
+            scope,
+            connection_identity: self.connection_identity.clone(),
+            attempted_resume,
+            resumed,
+        }
     }
 }
+
+async fn open(endpoint: &str) -> Result<(Socket, u64), Error> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(FRAME_LIMIT))
+        .max_frame_size(Some(FRAME_LIMIT));
+    let (mut socket, _) = tokio::time::timeout(
+        IO_TIMEOUT,
+        connect_async_with_config(endpoint, Some(config), false),
+    )
+    .await
+    .map_err(|_| Error::GatewayTimeout)?
+    .map_err(|_| Error::Transport)?;
+    let hello = tokio::time::timeout(IO_TIMEOUT, receive(&mut socket))
+        .await
+        .map_err(|_| Error::GatewayTimeout)??;
+    let interval = hello["d"]["heartbeat_interval"]
+        .as_u64()
+        .filter(|ms| (1..=300_000).contains(ms))
+        .ok_or(Error::Payload)?;
+    if hello["op"] != 10 {
+        return Err(Error::Payload);
+    }
+    Ok((socket, interval))
+}
+
+struct Checkpoint {
+    endpoint: String,
+    session_id: String,
+    sequence: u64,
+}
+
+/// An opaque, in-memory capability for one resume attempt. It is bound to the
+/// original Discord instance and is not a restart-safe session store.
+pub struct ResumeTicket {
+    checkpoint: Option<Checkpoint>,
+    connection_identity: Arc<()>,
+    scope: Scope,
+}
+
+/// Recommended action once a Gateway has yielded its terminal error.
+pub enum Recovery {
+    /// Attempt to continue this session using app-owned backoff.
+    Resume(ResumeTicket),
+    /// Resume is unavailable. Report that events may be missing before
+    /// explicitly starting a new session.
+    Gap,
+    /// Inspect the terminal error; do not blindly reconnect.
+    Stop,
+}
+
+/// State of replay as reported by Discord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeStatus {
+    NotAttempted,
+    Replaying,
+    Resumed,
+}
+
+type Driver = JoinHandle<(Error, Option<Checkpoint>)>;
 
 /// A bounded stream of authenticated Discord messages, ordered by receipt.
 /// Retain and process `Message` to reply; treat all its text as untrusted.
 pub struct Gateway {
     inbox: mpsc::Receiver<Message>,
-    driver: Option<JoinHandle<Result<(), Error>>>,
+    driver: Option<Driver>,
+    recovery: Option<Recovery>,
+    connection_identity: Arc<()>,
+    scope: Scope,
+    attempted_resume: bool,
+    resumed: Arc<AtomicBool>,
 }
 
 impl Gateway {
-    /// Wait for the next event. After a terminal error, drop this connection.
-    /// Cancelling this wait does not cancel the heartbeat driver.
+    /// Wait for the next event. After a terminal error, call `take_recovery`
+    /// before dropping this connection. Cancelling the wait does not cancel
+    /// the heartbeat driver.
     pub async fn next_message(&mut self) -> Result<Message, Error> {
         if let Some(message) = self.inbox.recv().await {
             return Ok(message);
@@ -134,9 +243,49 @@ impl Gateway {
         if let Some(driver) = &mut self.driver {
             let result = driver.await;
             self.driver = None;
-            result.map_err(|_| Error::GatewayClosed(None))??;
+            let (error, checkpoint) = match result {
+                Ok(value) => value,
+                Err(_) => {
+                    self.recovery = Some(Recovery::Stop);
+                    return Err(Error::GatewayClosed(None));
+                }
+            };
+            self.recovery = Some(match error {
+                Error::Authentication
+                | Error::Payload
+                | Error::Configuration
+                | Error::GatewayClosed(Some(4004 | 4010..=4014)) => Recovery::Stop,
+                Error::GatewayClosed(Some(1000 | 1001 | 4003 | 4007 | 4009)) => Recovery::Gap,
+                _ => match checkpoint {
+                    Some(checkpoint) => Recovery::Resume(ResumeTicket {
+                        checkpoint: Some(checkpoint),
+                        connection_identity: self.connection_identity.clone(),
+                        scope: self.scope,
+                    }),
+                    None => Recovery::Gap,
+                },
+            });
+            return Err(error);
         }
         Err(Error::GatewayClosed(None))
+    }
+
+    /// Take the decision once buffered events have been drained and
+    /// `next_message` returns the terminal error. Returns it at most once.
+    pub fn take_recovery(&mut self) -> Option<Recovery> {
+        self.recovery.take()
+    }
+
+    /// While resuming, keep polling `next_message` to drain replayed events.
+    /// `Resumed` marks Discord's replay completion, not application delivery.
+    pub fn resume_status(&self) -> ResumeStatus {
+        if !self.attempted_resume {
+            ResumeStatus::NotAttempted
+        } else if self.resumed.load(Ordering::Acquire) {
+            ResumeStatus::Resumed
+        } else {
+            ResumeStatus::Replaying
+        }
     }
 }
 
@@ -259,12 +408,50 @@ async fn transmit(socket: &mut Socket, payload: Value) -> Result<(), Error> {
     .map_err(|_| Error::Transport)
 }
 
+// Do not send a bot token to a URL outside Discord's Gateway hosts.
+fn resume_endpoint(raw: &str) -> Option<String> {
+    let mut endpoint = reqwest::Url::parse(raw).ok()?;
+    let host = endpoint.host_str()?;
+    let regional = host.strip_suffix(".discord.gg").is_some_and(|subdomain| {
+        subdomain.starts_with("gateway-")
+            && subdomain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if (host != "gateway.discord.gg" && !regional)
+        || endpoint.scheme() != "wss"
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.port().is_some()
+        || endpoint.path() != "/"
+        || endpoint.fragment().is_some()
+    {
+        return None;
+    }
+    endpoint.set_query(Some("v=10&encoding=json"));
+    Some(endpoint.into())
+}
+
+fn ready_checkpoint(data: &Value, sequence: u64) -> Option<Checkpoint> {
+    let session_id = data["session_id"]
+        .as_str()
+        .filter(|id| (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()))?;
+    let endpoint = resume_endpoint(data["resume_gateway_url"].as_str()?)?;
+    Some(Checkpoint {
+        endpoint,
+        session_id: session_id.into(),
+        sequence,
+    })
+}
+
 async fn drive(
     mut socket: Socket,
-    bot_id: String,
+    bot_id: &str,
     scope: Scope,
     interval_ms: u64,
     events: mpsc::Sender<Message>,
+    checkpoint: &mut Option<Checkpoint>,
+    resumed: &AtomicBool,
 ) -> Result<(), Error> {
     let period = Duration::from_millis(interval_ms);
     let now = SystemTime::now()
@@ -275,7 +462,9 @@ async fn drive(
         tokio::time::interval_at(Instant::now() + Duration::from_nanos(jitter), period);
     heartbeats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let ready_deadline = Instant::now() + IO_TIMEOUT;
-    let (mut ready, mut waiting_for_ack, mut sequence) = (false, false, None::<u64>);
+    let replaying = checkpoint.is_some();
+    let mut sequence = checkpoint.as_ref().map(|checkpoint| checkpoint.sequence);
+    let (mut ready, mut waiting_for_ack) = (false, false);
     loop {
         tokio::select! {
             _ = events.closed() => return Ok(()),
@@ -291,16 +480,29 @@ async fn drive(
                 let packet = packet?;
                 match packet["op"].as_u64().ok_or(Error::Payload)? {
                     0 => {
-                        sequence = Some(packet["s"].as_u64().ok_or(Error::Payload)?);
+                        let next = packet["s"].as_u64().ok_or(Error::Payload)?;
+                        if sequence.is_some_and(|previous| next <= previous) {
+                            continue;
+                        }
                         match packet["t"].as_str() {
-                            Some("READY") => {
-                                if id(&packet["d"]["user"]["id"]) != Some(bot_id.as_str()) {
+                            Some("READY") if !ready && !replaying => {
+                                if id(&packet["d"]["user"]["id"]) != Some(bot_id) {
                                     return Err(Error::Authentication);
                                 }
+                                *checkpoint = ready_checkpoint(&packet["d"], next);
                                 ready = true;
                             }
-                            Some("MESSAGE_CREATE") if ready => {
-                                if let Some(event) = message(&packet["d"], &bot_id, scope) {
+                            Some("READY") => {
+                                // A fresh session is not a valid answer to RESUME.
+                                *checkpoint = None;
+                                return Err(Error::GatewayClosed(None));
+                            }
+                            Some("RESUMED") if replaying => {
+                                ready = true;
+                                resumed.store(true, Ordering::Release);
+                            }
+                            Some("MESSAGE_CREATE") if ready || replaying => {
+                                if let Some(event) = message(&packet["d"], bot_id, scope) {
                                     events.try_send(event).map_err(|error| match error {
                                         mpsc::error::TrySendError::Full(_) => Error::GatewayBackpressure,
                                         mpsc::error::TrySendError::Closed(_) => Error::GatewayClosed(None),
@@ -308,6 +510,14 @@ async fn drive(
                                 }
                             }
                             _ => {}
+                        }
+                        if ready || replaying {
+                            // A full queue exits above, retaining the previous
+                            // sequence so the unsent event can be replayed.
+                            sequence = Some(next);
+                            if let Some(checkpoint) = checkpoint.as_mut() {
+                                checkpoint.sequence = next;
+                            }
                         }
                     }
                     1 => {
@@ -319,7 +529,15 @@ async fn drive(
                         }
                         waiting_for_ack = true;
                     }
-                    7 | 9 => return Err(Error::GatewayClosed(None)),
+                    7 => return Err(Error::GatewayClosed(None)),
+                    9 => {
+                        match packet["d"].as_bool() {
+                            Some(true) => {}
+                            Some(false) => *checkpoint = None,
+                            None => return Err(Error::Payload),
+                        }
+                        return Err(Error::GatewayClosed(None));
+                    }
                     11 => waiting_for_ack = false,
                     _ => {}
                 }

@@ -191,6 +191,10 @@ async fn missing_ack_and_wrong_identity_terminate_connection() {
                 Error::Authentication
             }
         );
+        assert!(matches!(
+            (ready_id, connection.take_recovery()),
+            ("100", Some(Recovery::Gap)) | ("101", Some(Recovery::Stop))
+        ));
         drop(connection);
         tokio::time::timeout(Duration::from_secs(5), peer)
             .await
@@ -236,13 +240,9 @@ async fn full_queue_is_reported_without_dropping_old_messages() {
         .await
         .unwrap();
         let _ = peer.next().await;
-        peer.send(Frame::Text(
-            json!({"op":0,"s":1,"t":"READY","d":{"user":{"id":"100"}}})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+        peer.send(Frame::Text(recoverable_ready().to_string().into()))
+            .await
+            .unwrap();
         for n in 0..=QUEUE_CAPACITY {
             peer.send(Frame::Text(
                 json!({"op":0,"s":n+2,"t":"MESSAGE_CREATE","d":event(&(n+400).to_string(), false)})
@@ -273,7 +273,125 @@ async fn full_queue_is_reported_without_dropping_old_messages() {
             connection.next_message().await.unwrap_err(),
             Error::GatewayBackpressure
         );
+        let Some(Recovery::Resume(ticket)) = connection.take_recovery() else {
+            panic!("expected recovery after a full queue");
+        };
+        // Replay must start before the message that could not be queued.
+        assert_eq!(
+            ticket.checkpoint.unwrap().sequence,
+            (QUEUE_CAPACITY + 1) as u64
+        );
     })
     .await
     .unwrap();
+}
+
+fn recoverable_ready() -> Value {
+    json!({
+        "op":0,"s":1,"t":"READY","d":{
+            "user":{"id":"100"},"session_id":"fixture-session",
+            "resume_gateway_url":"wss://gateway-us-east1-b.discord.gg",
+        }
+    })
+}
+
+type Peer = WebSocketStream<TcpStream>;
+
+async fn packet(peer: &mut Peer, value: Value) {
+    peer.send(Frame::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn handshake(listener: &TcpListener) -> (Peer, Value) {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut peer = accept_async(tcp).await.unwrap();
+    packet(&mut peer, json!({"op":10,"d":{"heartbeat_interval":15000}})).await;
+    let frame = peer.next().await.unwrap().unwrap();
+    let action = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    (peer, action)
+}
+
+#[test]
+fn resume_url_is_confined_to_discord_gateway_hosts() {
+    assert_eq!(
+        resume_endpoint("wss://gateway-us-east1-b.discord.gg?compress=zlib-stream"),
+        Some("wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json".into())
+    );
+    for host in [
+        "ws://gateway.discord.gg",
+        "wss://gateway.discord.gg.invalid",
+        "wss://gateway-other.discord.gg.invalid",
+        "wss://gateway.discord.gg@evil.invalid",
+        "wss://user@gateway.discord.gg",
+        "wss://gateway.discord.gg:444",
+        "wss://gateway.discord.gg/path",
+        "wss://not-gateway.discord.gg",
+        "wss://127.0.0.1/",
+    ] {
+        assert_eq!(resume_endpoint(host), None, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn explicit_resume_replays_then_reports_gap_and_never_identifies_for_the_caller() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (finish, allow_resume) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut initial, action) = handshake(&listener).await;
+            assert_eq!(action["op"], 2);
+            packet(&mut initial, recoverable_ready()).await;
+            packet(&mut initial, json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":event("400",false)})).await;
+            packet(&mut initial, json!({"op":9,"d":true})).await;
+
+            let (mut resume, action) = handshake(&listener).await;
+            assert_eq!(action, json!({"op":6,"d":{"token":"mock.bot.token","session_id":"fixture-session","seq":2}}));
+            packet(&mut resume, json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":event("400",false)})).await;
+            packet(&mut resume, json!({"op":0,"s":3,"t":"MESSAGE_CREATE","d":event("401",false)})).await;
+            allow_resume.await.unwrap();
+            packet(&mut resume, json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
+            packet(&mut resume, json!({"op":0,"s":5,"t":"MESSAGE_CREATE","d":event("402",false)})).await;
+            packet(&mut resume, json!({"op":7,"d":null})).await;
+
+            let (mut invalid, action) = handshake(&listener).await;
+            assert_eq!(action["op"], 6);
+            assert_eq!(action["d"]["seq"], 5);
+            packet(&mut invalid, json!({"op":9,"d":false})).await;
+            // The subsequent IDENTIFY only happens after the application
+            // observes the gap and explicitly calls connect again.
+            let (mut fresh, action) = handshake(&listener).await;
+            assert_eq!(action["op"], 2);
+            packet(&mut fresh, recoverable_ready()).await;
+        });
+        let discord = Discord::new("mock.bot.token", "100").unwrap();
+        let mut initial = discord.connect_to(&endpoint, Scope::DirectMessages).await.unwrap();
+        assert_eq!(initial.resume_status(), ResumeStatus::NotAttempted);
+        assert!(initial.take_recovery().is_none());
+        assert_eq!(initial.next_message().await.unwrap().event_id(), "400");
+        assert_eq!(initial.next_message().await.unwrap_err(), Error::GatewayClosed(None));
+        let Some(Recovery::Resume(mut ticket)) = initial.take_recovery() else {
+            panic!("expected resume ticket");
+        };
+        assert!(initial.take_recovery().is_none());
+        let different_connector = Discord::new("mock.bot.token", "100").unwrap();
+        assert!(matches!(different_connector.resume(&mut ticket).await, Err(Error::WrongDestination)));
+        let mut replay = discord.resume_to(&mut ticket, Some(&endpoint)).await.unwrap();
+        assert!(matches!(discord.resume(&mut ticket).await, Err(Error::Configuration)));
+        assert_eq!(replay.next_message().await.unwrap().event_id(), "401");
+        assert_eq!(replay.resume_status(), ResumeStatus::Replaying);
+        finish.send(()).unwrap();
+        assert_eq!(replay.next_message().await.unwrap().event_id(), "402");
+        assert_eq!(replay.resume_status(), ResumeStatus::Resumed);
+        assert_eq!(replay.next_message().await.unwrap_err(), Error::GatewayClosed(None));
+        let Some(Recovery::Resume(mut ticket)) = replay.take_recovery() else {
+            panic!("expected second resume ticket");
+        };
+        let mut invalid = discord.resume_to(&mut ticket, Some(&endpoint)).await.unwrap();
+        assert_eq!(invalid.next_message().await.unwrap_err(), Error::GatewayClosed(None));
+        assert!(matches!(invalid.take_recovery(), Some(Recovery::Gap)));
+        drop(discord.connect_to(&endpoint, Scope::DirectMessages).await.unwrap());
+        server.await.unwrap();
+    }).await.unwrap();
 }

@@ -54,8 +54,9 @@ body when verifying signatures. The included examples are deliberately narrow
 and use an allowlisted sender; they aren't production queue implementations.
 
 Discord reports a disconnect, lost heartbeat, or full event queue. Reconnect
-with backoff under application control; the preview cannot resume or backfill
-a disconnected Gateway session. Matrix encrypted rooms are outside this
+with application-controlled backoff. A still-valid session can
+[resume through the same connector](DISCORD.md#recover-an-interrupted-connection);
+backfilling a lost session is not supported. Matrix encrypted rooms are outside this
 crate's scope. WhatsApp support targets the official Cloud API, not a
 personal account through WhatsApp Web.
 
