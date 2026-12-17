@@ -1,4 +1,6 @@
-use soulsteads_chat::{AgentEvent, ToolDisplay, Turn, web::WebChat};
+use soulsteads_chat::{
+    AgentEvent, ToolDisplay, ToolUpdate, Turn, format::ToolStatus, web::WebChat,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,6 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
     let address = listener.local_addr()?;
+    let show_fixture_tools = std::env::var_os("WEB_CHAT_FIXTURE_TOOLS").is_some();
     let (chat, mut inbox) = WebChat::new("local-demo")?;
     let router = chat.loopback_router(address)?;
 
@@ -18,8 +21,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = turn.handle(AgentEvent::Typing).await;
             tokio::time::sleep(std::time::Duration::from_millis(650)).await;
             let result = async {
+                if show_fixture_tools {
+                    let mut tool =
+                        ToolUpdate::new("fixture-check", "exec_command", ToolStatus::Running);
+                    tool.command = Some("cargo test --locked");
+                    tool.input = Some("fixture input should stay hidden");
+                    turn.handle(AgentEvent::Tool(tool)).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                    let mut tool =
+                        ToolUpdate::new("fixture-check", "exec_command", ToolStatus::Completed);
+                    tool.output = Some("fixture output should stay hidden");
+                    tool.exit_code = Some(0);
+                    turn.handle(AgentEvent::Tool(tool)).await?;
+                }
                 turn.handle(AgentEvent::TextDelta("**Pong.**")).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let pause = if show_fixture_tools { 1200 } else { 350 };
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
                 turn.handle(AgentEvent::TextDelta(
                     " The local demo received your message.",
                 ))
