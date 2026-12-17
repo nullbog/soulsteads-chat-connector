@@ -42,8 +42,9 @@ providers you use. For example, add this to your app's `Cargo.toml`:
 soulsteads-chat = { git = "https://github.com/soulsteads/soulsteads-chat", default-features = false, features = ["telegram"] }
 ```
 
-Your Git client needs access to the repository. Pin a reviewed commit with
-`rev` for builds that shouldn't follow branch updates. Start from a provider
+This repository is private. If Git can access it but Cargo can't, try
+`CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build` to use your Git credentials.
+Pin a reviewed commit with `rev` for repeatable builds. Start from a provider
 example above or see [running a connector](docs/OPERATING.md) for the shared
 handler pattern.
 
