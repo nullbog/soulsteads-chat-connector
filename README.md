@@ -35,6 +35,7 @@ equivalent steps for each platform.
 
 Use [one shared API](docs/CONNECT-AN-APP.md) for agent replies, tool activity,
 and typing. The connector translates Markdown for the app that will display it.
+[Feed it an agent turn](docs/TURNS.md) to group and update tool activity.
 
 Each provider yields a shared `Message` and implements `Reply`. The original
 destination is attached to the message, so a reply cannot be redirected using

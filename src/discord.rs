@@ -364,6 +364,53 @@ impl Reply for Discord {
         }
         self.reply(to, text.body()).await
     }
+
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    async fn edit_formatted(
+        &self,
+        to: &Message,
+        posted: &crate::PostedReply,
+        text: &crate::format::FormattedText,
+    ) -> Result<(), Error> {
+        posted.validate(to)?;
+        let channel = match to.destination.as_ref() {
+            Destination::Discord { bot, channel, .. } if bot == &self.bot_id => channel,
+            _ => return Err(Error::WrongDestination),
+        };
+        if text.provider() != Provider::Discord {
+            return Err(Error::WrongDestination);
+        }
+        check_text(text.body(), 2000)?;
+        let message = posted.message_id();
+        if !valid_id(message) {
+            return Err(Error::Payload);
+        }
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Bot {}", self.token))
+                .map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let result = http::body_json(
+            self.client
+                .patch(format!(
+                    "{}/channels/{channel}/messages/{message}",
+                    self.api
+                ))
+                .header(reqwest::header::AUTHORIZATION, authorization)
+                .json(&json!({
+                    "content": text.body(),
+                    "flags": 4,
+                    "allowed_mentions": {"parse": [], "replied_user": false}
+                })),
+        )
+        .await?;
+        if id(&result["id"]) != Some(message) || id(&result["channel_id"]) != Some(channel) {
+            return Err(Error::Payload);
+        }
+        Ok(())
+    }
 }
 
 fn valid_id(value: &str) -> bool {

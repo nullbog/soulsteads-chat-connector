@@ -209,6 +209,52 @@ impl Reply for Mattermost {
         }
         self.send_reply(to, text.body()).await
     }
+
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    async fn edit_formatted(
+        &self,
+        to: &Message,
+        posted: &crate::PostedReply,
+        text: &crate::format::FormattedText,
+    ) -> Result<(), Error> {
+        posted.validate(to)?;
+        let (channel, root) = match to.destination.as_ref() {
+            Destination::Mattermost {
+                origin,
+                bot,
+                channel,
+                root,
+            } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
+            _ => return Err(Error::WrongDestination),
+        };
+        if text.provider() != Provider::Mattermost {
+            return Err(Error::WrongDestination);
+        }
+        check_text(text.body(), REPLY_LIMIT)?;
+        let post = posted.message_id();
+        if !valid_id(post) {
+            return Err(Error::Payload);
+        }
+        // PatchPost updates only the text; it does not replace the reply's
+        // root, props or attachments. The renderer already neutralizes tags.
+        let result = http::body_json(
+            self.client
+                .put(self.endpoint(&["posts", post, "patch"]))
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+                .json(&json!({"message": text.body()})),
+        )
+        .await?;
+        if id(&result["id"]) != Some(post)
+            || id(&result["channel_id"]) != Some(channel)
+            || id(&result["root_id"]) != Some(root)
+        {
+            return Err(Error::Payload);
+        }
+        Ok(())
+    }
 }
 
 impl Mattermost {

@@ -307,3 +307,52 @@ async fn typing_uses_same_mattermost_subpath_channel_and_thread() {
     assert_eq!(call.body, json!({"channel_id":CHANNEL,"parent_id":ROOT}));
     assert!(calls.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn native_edit_patches_only_text_on_the_original_site_and_thread() {
+    use crate::{PostedReply, format::render};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mattermost/", listener.local_addr().unwrap());
+        let bot = Mattermost::new(&endpoint, TOKEN, BOT).unwrap();
+        let incoming = posted(&envelope(post(ROOT)), bot.api.as_str(), BOT).unwrap();
+        let reply = PostedReply::new(
+            &incoming,
+            Receipt {
+                message_id: REPLY.into(),
+            },
+        );
+        let formatted = render(Provider::Mattermost, "**Done** @channel");
+        let wrong_site = Mattermost::new("https://other.example", TOKEN, BOT).unwrap();
+        assert_eq!(
+            wrong_site
+                .edit_formatted(&incoming, &reply, &formatted)
+                .await,
+            Err(Error::WrongDestination)
+        );
+        let expected = formatted.body().to_owned();
+        let fixture = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let response = json!({"id":REPLY,"channel_id":CHANNEL,"root_id":ROOT});
+            let edit = http_call(&mut tcp, "200 OK", response).await;
+            assert!(
+                edit.line
+                    .starts_with(&format!("PUT /mattermost/api/v4/posts/{REPLY}/patch "))
+            );
+            auth(&edit);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&edit.body).unwrap(),
+                json!({"message":expected})
+            );
+            assert!(!expected.contains("@channel"));
+        });
+        assert!(bot.supports_edits());
+        bot.edit_formatted(&incoming, &reply, &formatted)
+            .await
+            .unwrap();
+        fixture.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
