@@ -275,6 +275,67 @@ impl Reply for Matrix {
         }
         self.send_reply(to, text.plain(), Some(text.body())).await
     }
+
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    async fn edit_formatted(
+        &self,
+        to: &Message,
+        posted: &crate::PostedReply,
+        text: &crate::format::FormattedText,
+    ) -> Result<(), Error> {
+        posted.validate(to)?;
+        let room = match to.destination.as_ref() {
+            Destination::Matrix {
+                connector, room, ..
+            } if Arc::ptr_eq(connector, &self.connector) => room,
+            _ => return Err(Error::WrongDestination),
+        };
+        if text.provider() != Provider::Matrix {
+            return Err(Error::WrongDestination);
+        }
+        let event = posted.message_id();
+        if !valid_id(event, '$') {
+            return Err(Error::Payload);
+        }
+        check_text(text.plain(), 4000)?;
+        check_text(text.body(), 32_768)?;
+        // Legacy clients may show the prefixed fallback; modern clients
+        // replace the original content without changing its relation/thread.
+        let body = json!({
+            "msgtype":"m.text",
+            "body":format!("* {}", text.plain()),
+            "format":"org.matrix.custom.html",
+            "formatted_body":format!("* {}", text.body()),
+            "m.relates_to":{"rel_type":"m.replace","event_id":event},
+            "m.new_content":{
+                "msgtype":"m.text",
+                "body":text.plain(),
+                "format":"org.matrix.custom.html",
+                "formatted_body":text.body(),
+                "m.mentions":{"user_ids":[],"room":false}
+            },
+            "m.mentions":{"user_ids":[],"room":false}
+        });
+        if self.encrypted(room).await? {
+            return Err(Error::ProviderRejected);
+        }
+        let transaction = uuid::Uuid::new_v4().to_string();
+        let response = http::body_json(
+            self.client
+                .put(endpoint(
+                    &self.base,
+                    &["rooms", room, "send", "m.room.message", &transaction],
+                )?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+                .json(&body),
+        )
+        .await?;
+        id(&response["event_id"], '$').ok_or(Error::Payload)?;
+        Ok(())
+    }
 }
 
 impl Matrix {
@@ -397,3 +458,7 @@ fn without_reply_fallback(body: &str) -> &str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/connector_fixtures/matrix_tool.rs"]
+mod connector_tool_contract;

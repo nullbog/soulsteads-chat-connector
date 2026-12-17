@@ -161,17 +161,17 @@ fn required_id(value: &Value) -> Result<&str, Error> {
     value.as_str().filter(|s| id(s)).ok_or(Error::Payload)
 }
 
+fn valid_timestamp(s: &str) -> bool {
+    s.len() <= 32
+        && s.split_once('.').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+        })
+}
+
 fn required_timestamp(value: &Value) -> Result<&str, Error> {
     value
         .as_str()
-        .filter(|s| {
-            s.len() <= 32
-                && s.split_once('.').is_some_and(|(a, b)| {
-                    !a.is_empty()
-                        && !b.is_empty()
-                        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
-                })
-        })
+        .filter(|s| valid_timestamp(s))
         .ok_or(Error::Payload)
 }
 
@@ -222,19 +222,64 @@ impl Reply for Slack {
         }
         self.send_reply(to, text.body(), true).await
     }
+
+    #[cfg(feature = "formatting")]
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn edit_formatted(
+        &self,
+        to: &Message,
+        posted: &crate::PostedReply,
+        text: &crate::format::FormattedText,
+    ) -> Result<(), Error> {
+        posted.validate(to)?;
+        let (channel, _) = self.reply_destination(to)?;
+        if text.provider() != Provider::Slack {
+            return Err(Error::WrongDestination);
+        }
+        let ts = posted.message_id();
+        if !valid_timestamp(ts) {
+            return Err(Error::Payload);
+        }
+        check_text(text.body(), 4000)?;
+        // Updating the existing timestamp retains its thread; don't supply
+        // thread_ts, reset mention parsing, or promote it to the channel.
+        let body = json!({
+            "channel": channel, "ts": ts, "text": text.body(),
+            "parse": "none", "link_names": false, "reply_broadcast": false
+        });
+        let value = http::json(
+            self.client
+                .post(format!("{}/api/chat.update", self.origin))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )
+        .await?;
+        if value["channel"].as_str() != Some(channel) || value["ts"].as_str() != Some(ts) {
+            return Err(Error::Payload);
+        }
+        Ok(())
+    }
 }
 
 impl Slack {
-    async fn send_reply(&self, to: &Message, text: &str, mrkdwn: bool) -> Result<Receipt, Error> {
-        let (channel, root) = match to.destination.as_ref() {
+    fn reply_destination<'a>(&self, to: &'a Message) -> Result<(&'a str, &'a str), Error> {
+        match to.destination.as_ref() {
             Destination::Slack {
                 team,
                 app,
                 channel,
                 root,
-            } if team == &self.workspace && app == &self.app => (channel, root),
-            _ => return Err(Error::WrongDestination),
-        };
+            } if team == &self.workspace && app == &self.app => Ok((channel, root)),
+            _ => Err(Error::WrongDestination),
+        }
+    }
+
+    async fn send_reply(&self, to: &Message, text: &str, mrkdwn: bool) -> Result<Receipt, Error> {
+        let (channel, root) = self.reply_destination(to)?;
         check_text(text, 4000)?;
         // Encode Slack's control characters so reply text cannot become
         // a structured mention or a labeled link.
@@ -430,5 +475,75 @@ mod tests {
         assert_eq!(other.typing(&incoming).await, Err(Error::WrongDestination));
         assert_eq!(bot.typing(&incoming).await, Ok(TypingOutcome::Unsupported));
         assert!(calls.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn edits_only_the_posted_slack_reply_without_reposting() {
+        let (origin, calls) = server(vec![
+            (
+                200,
+                "",
+                json!({"ok":true,"channel":"C40","ts":"168000.0003"}).to_string(),
+            ),
+            (
+                200,
+                "",
+                json!({"ok":false,"error":"message_not_found"}).to_string(),
+            ),
+        ]);
+        let mut bot = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
+        bot.origin = origin.clone();
+        let mut other_bot = Slack::new("xoxb-test", "test-signing-key", "T11", "A20").unwrap();
+        other_bot.origin = origin;
+        let Ingress::Message(to) = event(&bot, fixture()).unwrap() else {
+            panic!("expected message");
+        };
+        let mut different = fixture();
+        different["event"]["thread_ts"] = json!("168000.0123");
+        let Ingress::Message(wrong_thread) = event(&bot, different).unwrap() else {
+            panic!("expected message");
+        };
+        let posted = crate::PostedReply::new(
+            &to,
+            Receipt {
+                message_id: "168000.0003".into(),
+            },
+        );
+        let text = crate::format::render(Provider::Slack, "**Complete** <@U99>");
+        assert!(bot.supports_edits());
+        assert_eq!(
+            bot.edit_formatted(&wrong_thread, &posted, &text).await,
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            other_bot.edit_formatted(&to, &posted, &text).await,
+            Err(Error::WrongDestination)
+        );
+        let formatted_for_telegram = crate::format::render(Provider::Telegram, "wrong");
+        assert_eq!(
+            bot.edit_formatted(&to, &posted, &formatted_for_telegram)
+                .await,
+            Err(Error::WrongDestination)
+        );
+        bot.edit_formatted(&to, &posted, &text).await.unwrap();
+        assert_eq!(
+            bot.edit_formatted(&to, &posted, &text).await,
+            Err(Error::ProviderRejected)
+        );
+        for call in calls.iter() {
+            assert!(call.request.starts_with("POST /api/chat.update "));
+            assert!(
+                call.headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer xoxb-test"))
+            );
+            assert_eq!(
+                call.body,
+                json!({
+                    "channel":"C40","ts":"168000.0003","text":"*Complete* &lt;@U99&gt;",
+                    "parse":"none","link_names":false,"reply_broadcast":false
+                })
+            );
+        }
     }
 }

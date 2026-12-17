@@ -417,3 +417,53 @@ async fn explicit_resume_replays_then_reports_gap_and_never_identifies_for_the_c
         server.await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn native_edit_updates_only_the_app_reply_in_its_original_channel() {
+    use crate::{PostedReply, format::render};
+
+    let (api, calls) = server(vec![(
+        200,
+        "",
+        json!({"id":"500","channel_id":"300"}).to_string(),
+    )]);
+    let mut discord = Discord::new("mock.bot.token", "100").unwrap();
+    discord.api = api;
+    let incoming = message(&event("400", false), "100", Scope::DirectMessages).unwrap();
+    let different = message(&event("401", false), "100", Scope::DirectMessages).unwrap();
+    let reply = PostedReply::new(
+        &incoming,
+        Receipt {
+            message_id: "500".into(),
+        },
+    );
+    let formatted = render(Provider::Discord, "**Done** @everyone");
+    assert!(discord.supports_edits());
+    assert_eq!(
+        discord.edit_formatted(&different, &reply, &formatted).await,
+        Err(Error::WrongDestination)
+    );
+    discord
+        .edit_formatted(&incoming, &reply, &formatted)
+        .await
+        .unwrap();
+    let call = calls.recv().unwrap();
+    assert!(
+        call.request
+            .starts_with("PATCH /channels/300/messages/500 ")
+    );
+    assert_eq!(
+        call.body,
+        json!({
+            "content": formatted.body(),
+            "flags": 4,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        })
+    );
+    assert!(
+        call.headers
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case("Authorization: Bot mock.bot.token"))
+    );
+    assert!(calls.try_recv().is_err());
+}

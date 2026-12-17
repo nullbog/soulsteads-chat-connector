@@ -1,5 +1,5 @@
 use crate::{
-    Error, Message, Receipt, Reply, Typing, TypingOutcome,
+    Error, Message, PostedReply, Receipt, Reply, Typing, TypingOutcome,
     format::{self, ToolKind, ToolPreview, ToolStatus},
 };
 use std::{future::Future, pin::Pin};
@@ -30,6 +30,30 @@ pub trait Chat: Send + Sync {
     /// Send a native typing signal when available. Never posts a substitute
     /// chat message or implicitly marks the inbound message read.
     fn indicate_typing<'a>(&'a self, to: &'a Message) -> ChatOperation<'a, TypingOutcome>;
+
+    #[doc(hidden)]
+    fn supports_tool_edits(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn post_tool_page<'a>(
+        &'a self,
+        _to: &'a Message,
+        _text: &'a format::FormattedText,
+    ) -> ChatOperation<'a, PostedReply> {
+        Box::pin(std::future::ready(Err(Error::Unsupported)))
+    }
+
+    #[doc(hidden)]
+    fn replace_tool_page<'a>(
+        &'a self,
+        _to: &'a Message,
+        _posted: &'a PostedReply,
+        _text: &'a format::FormattedText,
+    ) -> ChatOperation<'a, ()> {
+        Box::pin(std::future::ready(Err(Error::Unsupported)))
+    }
 }
 
 impl<T: Reply + Typing + Send + Sync> Chat for T {
@@ -60,5 +84,30 @@ impl<T: Reply + Typing + Send + Sync> Chat for T {
 
     fn indicate_typing<'a>(&'a self, to: &'a Message) -> ChatOperation<'a, TypingOutcome> {
         Box::pin(self.typing(to))
+    }
+
+    fn supports_tool_edits(&self) -> bool {
+        self.supports_edits()
+    }
+
+    fn post_tool_page<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a format::FormattedText,
+    ) -> ChatOperation<'a, PostedReply> {
+        Box::pin(async move {
+            self.reply_formatted(to, text)
+                .await
+                .map(|receipt| PostedReply::new(to, receipt))
+        })
+    }
+
+    fn replace_tool_page<'a>(
+        &'a self,
+        to: &'a Message,
+        posted: &'a PostedReply,
+        text: &'a format::FormattedText,
+    ) -> ChatOperation<'a, ()> {
+        Box::pin(self.edit_formatted(to, posted, text))
     }
 }

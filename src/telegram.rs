@@ -173,6 +173,49 @@ impl Reply for Telegram {
         self.send_reply(chat, message, topic, text.body(), true)
             .await
     }
+
+    #[cfg(feature = "formatting")]
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn edit_formatted(
+        &self,
+        to: &Message,
+        posted: &crate::PostedReply,
+        text: &crate::format::FormattedText,
+    ) -> Result<(), Error> {
+        posted.validate(to)?;
+        let (chat, incoming_id, _) = self.reply_destination(to)?;
+        if text.provider() != Provider::Telegram {
+            return Err(Error::WrongDestination);
+        }
+        let message_id = posted
+            .message_id()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0 && *id != incoming_id)
+            .ok_or(Error::Payload)?;
+        check_text(text.plain(), 4096)?;
+        check_text(text.body(), 32_768)?;
+        let body = json!({
+            "chat_id": chat,
+            "message_id": message_id,
+            "text": text.body(),
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": true}
+        });
+        // The chat and message ID point to the existing forum message; the
+        // edit API does not take a thread ID or change reply relationships.
+        let value = http::json(self.client.post(self.url("editMessageText")).json(&body)).await?;
+        if value["result"]["message_id"].as_i64() != Some(message_id)
+            || value["result"]["chat"]["id"].as_i64() != Some(chat)
+        {
+            return Err(Error::Payload);
+        }
+        Ok(())
+    }
 }
 
 impl Telegram {
@@ -548,5 +591,74 @@ mod tests {
         let second = calls.recv().unwrap();
         assert_eq!(second.body, json!({"chat_id": 92,"action":"typing"}));
         assert!(calls.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn edits_only_the_posted_telegram_reply_without_reposting() {
+        let (origin, calls) = server(vec![
+            (
+                200,
+                "",
+                json!({"ok":true,"result":{"message_id":13,"chat":{"id":-1005}}}).to_string(),
+            ),
+            (429, "Retry-After: 7\r\n", "{}".into()),
+        ]);
+        let mut bot = Telegram::new("10:fixture").unwrap();
+        bot.origin = origin.clone();
+        let mut other_bot = Telegram::new("20:fixture").unwrap();
+        other_bot.origin = origin;
+        let source = |chat, topic| {
+            json!({
+                "chat":{"id":chat}, "from":{"id":92,"is_bot":false},
+                "message_id":11,"is_topic_message":true,"message_thread_id":topic,"text":"ping"
+            })
+        };
+        let to = bot.message(71, &source(-1005, 8)).unwrap().unwrap();
+        let wrong_topic = bot.message(72, &source(-1005, 9)).unwrap().unwrap();
+        let other_chat = bot.message(73, &source(-1006, 8)).unwrap().unwrap();
+        let posted = crate::PostedReply::new(
+            &to,
+            Receipt {
+                message_id: "13".into(),
+            },
+        );
+        let text = crate::format::render(Provider::Telegram, "**Complete** `BUILD_OK`");
+        assert!(bot.supports_edits());
+        for wrong in [&wrong_topic, &other_chat] {
+            assert_eq!(
+                bot.edit_formatted(wrong, &posted, &text).await,
+                Err(Error::WrongDestination)
+            );
+        }
+        assert_eq!(
+            other_bot.edit_formatted(&to, &posted, &text).await,
+            Err(Error::WrongDestination)
+        );
+        let formatted_for_slack = crate::format::render(Provider::Slack, "wrong");
+        assert_eq!(
+            bot.edit_formatted(&to, &posted, &formatted_for_slack).await,
+            Err(Error::WrongDestination)
+        );
+        bot.edit_formatted(&to, &posted, &text).await.unwrap();
+        assert_eq!(
+            bot.edit_formatted(&to, &posted, &text).await,
+            Err(Error::RateLimited {
+                retry_after_seconds: Some(7)
+            })
+        );
+        for call in calls.iter() {
+            assert!(
+                call.request
+                    .starts_with("POST /bot10:fixture/editMessageText ")
+            );
+            assert_eq!(
+                call.body,
+                json!({
+                    "chat_id": -1005, "message_id": 13,
+                    "text": "<b>Complete</b> <code>BUILD_OK</code>", "parse_mode":"HTML",
+                    "link_preview_options":{"is_disabled":true}
+                })
+            );
+        }
     }
 }

@@ -3,7 +3,8 @@
 Choose the Cargo feature for the connector you run. The app configures its
 credentials and approves which sender and conversation IDs can use it.
 After a connector yields an approved message, use the same operations for
-every provider:
+every provider. For a full run with repeated tool updates and one final reply,
+use [the turn API](TURNS.md).
 
 ```rust
 use soulsteads_chat::{Chat, Error, Message, TypingOutcome, format::{ToolPreview, ToolStatus}};

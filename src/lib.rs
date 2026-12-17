@@ -8,6 +8,10 @@ mod chat;
 #[cfg(feature = "formatting")]
 pub use chat::{Chat, ChatOperation};
 #[cfg(feature = "formatting")]
+mod turn;
+#[cfg(feature = "formatting")]
+pub use turn::{AgentEvent, PostedReply, ToolDisplay, ToolUpdate, Turn, TurnDelivery};
+#[cfg(feature = "formatting")]
 pub mod format;
 
 #[cfg(feature = "discord")]
@@ -182,6 +186,10 @@ pub enum Error {
     GatewayBackpressure,
     #[error("provider returned an unsuccessful result")]
     ProviderRejected,
+    #[error("this connector does not support the requested chat operation")]
+    Unsupported,
+    #[error("this chat turn has already ended")]
+    TurnClosed,
     #[error("provider rate limited the request")]
     RateLimited { retry_after_seconds: Option<u64> },
 }
@@ -212,6 +220,23 @@ pub trait Reply {
             }
             self.reply(to, text.plain()).await
         }
+    }
+
+    #[cfg(feature = "formatting")]
+    #[doc(hidden)]
+    fn supports_edits(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "formatting")]
+    #[doc(hidden)]
+    fn edit_formatted(
+        &self,
+        _to: &Message,
+        _posted: &PostedReply,
+        _text: &format::FormattedText,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Err(Error::Unsupported))
     }
 }
 

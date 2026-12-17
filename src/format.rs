@@ -609,8 +609,21 @@ pub fn tool_notice(
     status: ToolStatus,
     preview: ToolPreview<'_>,
 ) -> FormattedText {
+    tool_notice_count(provider, kind, status, preview, 1)
+}
+
+pub(crate) fn tool_notice_count(
+    provider: Provider,
+    kind: ToolKind,
+    status: ToolStatus,
+    preview: ToolPreview<'_>,
+    count: usize,
+) -> FormattedText {
     let syntax = syntax_for(provider);
-    let notice = tool_activity(kind, status);
+    let mut notice = tool_activity(kind, status);
+    if count > 1 {
+        let _ = write!(notice, " ({count}x)");
+    }
     let render_notice = |syntax| {
         let mut renderer = Renderer::new(syntax);
         renderer.out.push_str(&notice);
@@ -640,6 +653,33 @@ pub fn tool_notice(
         plain,
         body,
     }
+}
+
+pub(crate) fn join_notices(provider: Provider, notices: &[FormattedText]) -> FormattedText {
+    let syntax = syntax_for(provider);
+    let separator = if syntax == Syntax::MatrixHtml {
+        "<br><br>"
+    } else {
+        "\n\n"
+    };
+    FormattedText {
+        provider,
+        syntax,
+        plain: notices
+            .iter()
+            .map(FormattedText::plain)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        body: notices
+            .iter()
+            .map(FormattedText::body)
+            .collect::<Vec<_>>()
+            .join(separator),
+    }
+}
+
+pub(crate) fn preview_has_hidden_controls(text: &str) -> bool {
+    text.chars().any(char::is_control) || sanitize(text).len() != text.len()
 }
 
 #[cfg(test)]

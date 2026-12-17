@@ -322,3 +322,70 @@ async fn typing_never_broadens_a_matrix_thread_or_targets_encrypted_rooms() {
     assert!(next(&calls).request.contains("/state "));
     assert!(calls.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn native_edit_replaces_only_the_app_event_and_preserves_its_thread() {
+    use crate::{PostedReply, format::render};
+
+    let mut threaded = event("$input", "ping");
+    threaded["content"]["m.relates_to"] =
+        json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$prior"}});
+    let (origin, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(
+            json!({"next_batch":"next","rooms":{"join":{(ROOM):{"timeline":{"events":[threaded]}}}}}),
+        ),
+        ok(json!([])),
+        ok(json!([])),
+        ok(json!({"event_id":"$edit"})),
+        ok(
+            json!([{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]),
+        ),
+    ]);
+    let matrix = Matrix::connect(&origin, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    let batch = matrix.sync(Some("before")).await.unwrap();
+    let incoming = &batch.messages[0];
+    assert_eq!(incoming.thread_id(), Some("$root"));
+    let reply = PostedReply::new(
+        incoming,
+        Receipt {
+            message_id: "$app-reply".into(),
+        },
+    );
+    let formatted = render(Provider::Matrix, "**Done**");
+    assert!(matrix.supports_edits());
+    matrix
+        .edit_formatted(incoming, &reply, &formatted)
+        .await
+        .unwrap();
+    assert_eq!(
+        matrix.edit_formatted(incoming, &reply, &formatted).await,
+        Err(Error::ProviderRejected)
+    );
+    for path in ["whoami", "sync?", "/state ", "/state "] {
+        assert!(next(&calls).request.contains(path));
+    }
+    let edit = next(&calls);
+    assert!(
+        edit.request
+            .starts_with("PUT /_matrix/client/v3/rooms/!room:localhost/send/m.room.message/")
+    );
+    assert_eq!(
+        edit.body,
+        json!({
+            "msgtype":"m.text", "body":"* Done",
+            "format":"org.matrix.custom.html","formatted_body":"* <b>Done</b>",
+            "m.mentions":{"user_ids":[],"room":false},
+            "m.relates_to":{"rel_type":"m.replace","event_id":"$app-reply"},
+            "m.new_content":{
+                "msgtype":"m.text","body":"Done",
+                "format":"org.matrix.custom.html","formatted_body":"<b>Done</b>",
+                "m.mentions":{"user_ids":[],"room":false}
+            }
+        })
+    );
+    assert!(next(&calls).request.contains("/state "));
+    assert!(calls.try_recv().is_err());
+}
