@@ -198,7 +198,7 @@ impl Reply for Mattermost {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
         check_text(text, REPLY_LIMIT)?;
         let text = text.replace('@', "@\u{200b}");
-        self.send_reply(to, &text).await
+        self.send_reply(to, &text, false).await
     }
 
     #[cfg(feature = "formatting")]
@@ -210,7 +210,19 @@ impl Reply for Mattermost {
         if text.provider() != Provider::Mattermost {
             return Err(Error::WrongDestination);
         }
-        self.send_reply(to, text.body()).await
+        self.send_reply(to, text.body(), false).await
+    }
+
+    async fn reply_formatted_in_context(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Mattermost {
+            return Err(Error::WrongDestination);
+        }
+        self.send_reply(to, text.body(), to.context() == crate::ChatContext::Main)
+            .await
     }
 
     fn supports_edits(&self) -> bool {
@@ -262,7 +274,12 @@ impl Reply for Mattermost {
 }
 
 impl Mattermost {
-    async fn send_reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+    async fn send_reply(
+        &self,
+        to: &Message,
+        text: &str,
+        top_level: bool,
+    ) -> Result<Receipt, Error> {
         let (channel, root) = match to.destination.as_ref() {
             Destination::Mattermost {
                 origin,
@@ -281,7 +298,7 @@ impl Mattermost {
                 .header(reqwest::header::AUTHORIZATION, self.auth.clone())
                 .json(&json!({
                     "channel_id": channel,
-                    "root_id": root,
+                    "root_id": if top_level { "" } else { root },
                     "message": text
                 })),
         )

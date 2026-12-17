@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
-web = ["formatting", "dep:axum", "axum/multipart", "dep:serde", "dep:tokio"]
+web = ["formatting", "dep:serde", "dep:tokio"]
 formatting = ["dep:pulldown-cmark", "dep:url"]
 mattermost = ["formatting", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 matrix = ["formatting", "dep:reqwest", "dep:serde_json", "dep:uuid"]
@@ -20,7 +20,6 @@ telegram = ["formatting", "dep:reqwest", "reqwest/multipart", "dep:serde_json", 
 slack = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 
 [dependencies]
-axum = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 url = { version = "2", optional = true }
@@ -35,7 +34,7 @@ hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [[example]]
@@ -72,5 +71,9 @@ name = "telegram_deferred"
 required-features = ["telegram"]
 
 [[example]]
-name = "web_chat"
+name = "web_provider_fixture"
+required-features = ["web"]
+
+[[test]]
+name = "web_host_provider"
 required-features = ["web"]

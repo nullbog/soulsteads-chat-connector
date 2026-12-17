@@ -231,6 +231,7 @@ fn processes_only_user_text_and_maps_top_level_to_its_own_thread() {
     let origin = "https://example.org/api/v4";
     let top = posted(&envelope(post("")), origin, BOT).unwrap();
     assert_eq!(top.thread_id(), None);
+    assert_eq!(top.context(), crate::ChatContext::Main);
     let root = match top.destination.as_ref() {
         Destination::Mattermost { root, .. } => root,
         #[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]

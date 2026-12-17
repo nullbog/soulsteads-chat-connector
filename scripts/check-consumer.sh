@@ -35,10 +35,10 @@ serde_json = "1"
 sha2 = "0.10"
 TOML
 
-for provider in telegram telegram_deferred slack discord mattermost matrix whatsapp web_chat; do
+for provider in telegram telegram_deferred slack discord mattermost matrix whatsapp; do
     cp "$crate/examples/$provider.rs" "$consumer/src/bin/$provider.rs"
 done
-cp "$crate/tests/multi_provider.rs" "$consumer/tests/"
+cp "$crate/tests/multi_provider.rs" "$crate/tests/web_host_provider.rs" "$consumer/tests/"
 # Reuse the package's locked versions; Cargo updates the root dependency graph
 # for the downstream app. No registry requests or provider accounts are needed.
 cp "$crate/Cargo.lock" "$consumer/Cargo.lock"

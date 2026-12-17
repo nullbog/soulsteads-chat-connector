@@ -467,3 +467,81 @@ async fn native_edit_updates_only_the_app_reply_in_its_original_channel() {
     );
     assert!(calls.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn classifies_guild_channels_without_inheriting_parent_access() {
+    use crate::{
+        ChatContext,
+        access::{AccessPolicy, AccessRule, ContextScope, Interaction, SenderScope},
+    };
+    let (url, requests) = server(vec![
+        (
+            200,
+            "",
+            json!({"id":"300","guild_id":"900","type":0}).to_string(),
+        ),
+        (
+            200,
+            "",
+            json!({"id":"301","guild_id":"900","type":11,"parent_id":"300"}).to_string(),
+        ),
+        (
+            200,
+            "",
+            json!({"id":"301","guild_id":"901","type":11,"parent_id":"300"}).to_string(),
+        ),
+    ]);
+    let mut bot = Discord::new("fixture.token", "100").unwrap();
+    bot.api = url;
+    let mut main_event = event("400", true);
+    main_event["content"] = json!("");
+    main_event["attachments"] = json!([{
+        "id": "800", "filename":"report.txt","size":4,
+        "url":"https://cdn.discordapp.com/attachments/300/800/report.txt?hm=fixture"
+    }]);
+    let mut thread_event = main_event.clone();
+    thread_event["id"] = json!("401");
+    thread_event["channel_id"] = json!("301");
+    thread_event["attachments"][0]["url"] =
+        json!("https://cdn.discordapp.com/attachments/301/800/report.txt?hm=fixture");
+    let mut main = message(&main_event, "100", Scope::DirectAndGuildMessages).unwrap();
+    let mut thread = message(&thread_event, "100", Scope::DirectAndGuildMessages).unwrap();
+    let main_rules = [AccessRule {
+        provider: Provider::Discord,
+        conversation: "300",
+        context: ContextScope::Main,
+        sender: SenderScope::Exact("200"),
+        interaction: Interaction::Attachment,
+    }];
+    let thread_rules = [AccessRule {
+        provider: Provider::Discord,
+        conversation: "301",
+        context: ContextScope::Thread("301"),
+        ..main_rules[0]
+    }];
+    let main_only = AccessPolicy::new(&main_rules);
+    let thread_only = AccessPolicy::new(&thread_rules);
+    assert_eq!(thread.context(), ChatContext::Unknown);
+    assert!(!thread_only.allows(&thread, Interaction::Attachment));
+    bot.resolve_context(&mut main).await.unwrap();
+    bot.resolve_context(&mut thread).await.unwrap();
+    assert_eq!(main.context(), ChatContext::Main);
+    assert_eq!(thread.context(), ChatContext::Thread("301"));
+    assert_eq!(thread.parent_conversation_id(), Some("300"));
+    assert!(main_only.allows(&main, Interaction::Attachment));
+    assert!(thread_only.allows(&thread, Interaction::Attachment));
+    assert!(!main_only.allows(&thread, Interaction::Attachment));
+    assert!(!thread_only.allows(&main, Interaction::Attachment));
+    assert!(!thread_only.allows(&thread, Interaction::Approval));
+    assert_eq!(bot.resolve_context(&mut thread).await, Err(Error::Payload));
+    assert_eq!(thread.context(), ChatContext::Unknown);
+    assert!(thread.parent_conversation_id().is_none());
+    for route in [
+        "GET /channels/300 ",
+        "GET /channels/301 ",
+        "GET /channels/301 ",
+    ] {
+        assert!(requests.recv().unwrap().request.starts_with(route));
+    }
+    assert!(requests.try_recv().is_err());
+}

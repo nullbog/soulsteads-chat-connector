@@ -1,59 +1,59 @@
-# Web chat
+# Web chat provider API
 
-Enable the `web` feature for a self-contained browser conversation transport.
-No Agent Messaging workspace, ACP, or chat account is required.
+Enable the `web` feature to use `soulsteads_chat::web::WebChat` inside an
+existing application such as Agent Messaging. The crate provides a bounded,
+in-memory chat transport and transcript projection. It does not serve HTTP,
+ship a frontend, or create a workspace.
+
+## Wire it into your host
+
+1. After authenticating a request, resolve its room and optional thread in your
+   app. Create one `WebChat::new(room_id)` for a main timeline, or one
+   `WebChat::for_thread(room_id, thread_id)` for a thread. Reuse that instance
+   for the route, and continuously consume its bounded receiver. Room and
+   thread IDs label messages; they do not grant access.
+2. Accept a message through `submit(verified_actor_id, text)` or
+   `submit_with_attachment(verified_actor_id, caption, attachment)`. The
+   receiver yields a regular `Message` with its room, optional thread, and
+   original reply route. Associate event IDs with the host route: IDs are
+   scoped to the provider instance rather than globally unique.
+3. Feed the agent's events through `Turn`, or use `Chat` to post replies,
+   tool notices, and typing signals. Use `AttachmentChat` to receive the
+   incoming file or reply with one. Do not act on a user event until the host
+   has admitted it.
+4. After checking read access, call `snapshot_after(cursor)`. Use cursor
+   zero to start, retain the returned cursor only for this instance, and
+   refresh from the returned retained rows when `gap` is true. Changed rows
+   keep their message ID. Fetch files with `retained_attachment(row_id)`
+   only after authorizing access to the same host-selected route.
+
+Typing expires and clears when a reply is delivered. Streamed deltas and the
+final answer share one row; update rows by ID rather than adding one per delta.
+The provider retains up to 64 transcript rows, 32 pending incoming messages,
+and 16 MiB of transcript attachments. It can evict rows sooner to fit the
+attachment budget. Files are limited to one per message and 2 MiB each; snapshots
+carry metadata, not file bytes. These are per-instance limits, not global host
+quotas. Retained state disappears when the provider instance is dropped.
+
+Use your own routes, session checks, and durable history. The host also owns
+backpressure handling, deduplication, storage, agent scheduling, approval
+decisions, and restart recovery. Render inbound and plain strings as text. If
+your UI consumes the formatted projection, constrain it to your normal HTML
+allowlist. See [attachments](ATTACHMENTS.md) for the shared file contract.
+
+## Provider verification
+
+The Rust suite covers room and thread isolation, per-route snapshots and
+files, and in-place status and reply updates. A development-only fixture
+connects the public API to loopback HTTP so Chromium can exercise the same
+operations at mobile and desktop widths. It is not a deployable chat app.
+Install Python Playwright and Chromium, then run from the checkout:
 
 ```sh
-cargo run --locked --features web --example web_chat
+cargo build --locked --features web --example web_provider_fixture
+python tests/web_browser.py target/debug/examples/web_provider_fixture
 ```
 
-Open **http://127.0.0.1:8789** and send a message. This local fixture displays
-a short typing indicator and a formatted reply. For another port, set
-`WEB_CHAT_PORT` first. The included server is a single local demo, not a public
-endpoint. Any process on the machine can use its loopback port; don't proxy or
-tunnel it. The server rejects foreign Host/Origin values and does not permit
-browser cross-origin requests.
-
-For an authenticated application, create one `WebChat` per conversation.
-Use your own session/authentication middleware to select the authorized
-conversation and actor. Submit text through
-`chat.submit(authenticated_actor_id, text)`, and consume the bounded receiver.
-Each accepted event is a regular `Message`; use the shared `Chat` interface
-to reply, show tool notices, and signal typing through that same instance.
-An identically named conversation cannot deliver someone else's reply.
-Read `chat.snapshot_after(cursor)` only after checking the reader's
-authorization. Start with cursor `0`, then keep the returned cursor. A gap
-means part of the transcript is no longer available.
-
-This transport holds at most 64 transcript rows and 32 pending incoming
-messages, and it coerces neither stored identity nor route data from the demo
-browser. An exhausted inbox refuses the new input instead of claiming success.
-Retained reply edits keep the same message ID; polling clients replace those
-rows by ID and advance the stream cursor. `Turn::handle(AgentEvent::TextDelta(..))`
-updates the browser reply in place. The final event settles that same row,
-without a duplicate message. Typing expires automatically and
-clears on a new reply. Stores, access rules, retry/deduplication policy, agent
-scheduling, permission prompts, and restart recovery belong to the app.
-The demo keeps [file attachments](ATTACHMENTS.md) in memory. Images and regular
-files are downloadable in the conversation, up to 2 MiB per file.
-
-Browser UI uses text for ordinary messages and a narrow HTML allowlist for the
-common renderer. Don't inject fallback or inbound text as HTML in your own app.
-
-
-## Verify in Chromium
-
-The locked Rust suite exercises the real local HTTP routes, isolated
-conversations, typing, and replace-in-place stream updates. For the
-desktop and narrow browser check, install Python Playwright and Chromium,
-then run:
-
-```sh
-cargo build --locked --features web --example web_chat
-python tests/web_browser.py target/debug/examples/web_chat
-```
-
-The browser check feeds synthetic tool events, not shell commands. It verifies
-that the terminal notice keeps its row when it completes, that tool input and
-output stay hidden by default, and that streaming settles into one reply.
-Set `CHROMIUM_EXECUTABLE` if using an existing Chromium binary.
+Set `CHROMIUM_EXECUTABLE` if using an existing browser binary. The fixture
+uses synthetic agent events and does not run shell commands or contact a
+model. Do not expose it through a proxy or port forward.

@@ -82,6 +82,62 @@ impl Discord {
         })
     }
 
+    /// Resolve the channel kind of a guild message for access checks.
+    ///
+    /// This is a separate REST read; it never stalls the Gateway heartbeat
+    /// or changes the physical reply channel. An error leaves context unknown
+    /// and callers must not assume it belongs to the main room.
+    pub async fn resolve_context(&self, message: &mut Message) -> Result<(), Error> {
+        let Destination::Discord {
+            bot,
+            channel,
+            guild,
+            resolved_main,
+            parent,
+            ..
+        } = message.destination.as_mut()
+        else {
+            return Err(Error::WrongDestination);
+        };
+        if bot != &self.bot_id {
+            return Err(Error::WrongDestination);
+        }
+        let Some(guild) = guild else {
+            return Ok(());
+        };
+        // Discard any earlier classification before rechecking.
+        *resolved_main = false;
+        *parent = None;
+        message.thread_id = None;
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Bot {}", self.token))
+                .map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let value = http::body_json(
+            self.client
+                .get(format!("{}/channels/{channel}", self.api))
+                .header(reqwest::header::AUTHORIZATION, authorization),
+        )
+        .await?;
+        if id(&value["id"]) != Some(channel.as_str())
+            || id(&value["guild_id"]) != Some(guild.as_str())
+        {
+            return Err(Error::Payload);
+        }
+        match value["type"].as_u64() {
+            Some(10..=12) => {
+                let room = id(&value["parent_id"])
+                    .filter(|p| *p != channel)
+                    .ok_or(Error::Payload)?;
+                *parent = Some(room.into());
+                message.thread_id = Some(channel.clone());
+            }
+            Some(0 | 2 | 5 | 13) => *resolved_main = true,
+            _ => return Err(Error::Unsupported),
+        }
+        Ok(())
+    }
+
     /// Open a new, unsharded Gateway session. This does not recover missed
     /// events from a previous session. The driver handles heartbeats.
     pub async fn connect(&self, scope: Scope) -> Result<Gateway, Error> {
@@ -438,6 +494,11 @@ fn message(d: &Value, bot_id: &str, scope: Scope) -> Option<Message> {
     }
     let sender = id(&d["author"]["id"])?;
     let channel = id(&d["channel_id"])?;
+    let guild = if d["guild_id"].is_null() {
+        None
+    } else {
+        Some(id(&d["guild_id"])?.to_owned())
+    };
     let event = id(&d["id"])?;
     let text = d["content"].as_str()?;
     let attachment = d["attachments"]
@@ -461,6 +522,9 @@ fn message(d: &Value, bot_id: &str, scope: Scope) -> Option<Message> {
             channel: channel.into(),
             message: event.into(),
             attachment,
+            guild,
+            resolved_main: false,
+            parent: None,
         }),
     })
 }

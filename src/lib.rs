@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 use std::future::Future;
 
+pub mod access;
 mod attachment;
 pub use attachment::{Attachment, AttachmentInfo, MAX_ATTACHMENT_BYTES};
 #[cfg(feature = "formatting")]
@@ -65,6 +66,17 @@ pub enum Provider {
     Matrix,
     WhatsApp,
     Web,
+}
+
+/// Context where an incoming message actually appeared. Separate from the
+/// reply anchor: e.g. Slack can reply in a thread from a main-channel event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ChatContext<'a> {
+    Main,
+    Thread(&'a str),
+    /// The connector has not established the channel's type.
+    Unknown,
 }
 
 /// A human-authored text event, with its original reply destination attached.
@@ -136,6 +148,9 @@ enum Destination {
         channel: String,
         message: String,
         attachment: Option<crate::discord::DiscordAttachment>,
+        guild: Option<String>,
+        resolved_main: bool,
+        parent: Option<String>,
     },
     #[cfg(feature = "telegram")]
     Telegram {
@@ -151,6 +166,7 @@ enum Destination {
         app: String,
         channel: String,
         root: String,
+        thread_reply: bool,
         attachment: Option<crate::slack::SlackAttachment>,
     },
 }
@@ -221,6 +237,41 @@ impl Message {
     pub fn conversation_id(&self) -> &str {
         &self.conversation_id
     }
+    /// Classify the inbound location without changing its private reply route.
+    pub fn context(&self) -> ChatContext<'_> {
+        #[cfg(feature = "slack")]
+        if let Destination::Slack {
+            thread_reply: false,
+            ..
+        } = self.destination.as_ref()
+        {
+            return ChatContext::Main;
+        }
+        #[cfg(feature = "discord")]
+        if let Destination::Discord {
+            guild: Some(_),
+            resolved_main: false,
+            parent: None,
+            ..
+        } = self.destination.as_ref()
+        {
+            return ChatContext::Unknown;
+        }
+        self.thread_id()
+            .map_or(ChatContext::Main, ChatContext::Thread)
+    }
+
+    /// Parent channel, when a connector such as Discord treats a thread as its
+    /// own channel. Informational only: it does not grant access to the thread.
+    pub fn parent_conversation_id(&self) -> Option<&str> {
+        #[cfg(feature = "discord")]
+        if let Destination::Discord { parent, .. } = self.destination.as_ref() {
+            return parent.as_deref();
+        }
+        None
+    }
+
+    /// Legacy reply anchor. Use [Self::context] to classify incoming messages.
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }
@@ -295,6 +346,19 @@ pub trait Reply {
             }
             self.reply(to, text.plain()).await
         }
+    }
+
+    #[cfg(feature = "formatting")]
+    #[doc(hidden)]
+    fn reply_formatted_in_context(
+        &self,
+        to: &Message,
+        text: &format::FormattedText,
+    ) -> impl Future<Output = Result<Receipt, Error>> + Send
+    where
+        Self: Sync,
+    {
+        self.reply_formatted(to, text)
     }
 
     #[cfg(feature = "formatting")]

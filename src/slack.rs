@@ -139,9 +139,10 @@ impl Slack {
         let event_id = required_id(&payload["event_id"])?;
         let actor = required_id(&event["user"])?;
         let channel = required_id(&event["channel"])?;
+        let own_timestamp = required_timestamp(&event["ts"])?;
         let root = match event.get("thread_ts") {
-            Some(root) => required_timestamp(root)?,
-            None => required_timestamp(&event["ts"])?,
+            Some(root) if !root.is_null() => required_timestamp(root)?,
+            _ => own_timestamp,
         };
         Ok(Ingress::Message(Message {
             provider: Provider::Slack,
@@ -155,6 +156,7 @@ impl Slack {
                 app: self.app.clone(),
                 channel: channel.into(),
                 root: root.into(),
+                thread_reply: root != own_timestamp,
                 attachment,
             }),
         }))
@@ -266,70 +268,96 @@ impl AttachmentChat for Slack {
         text: &'a str,
         attachment: &'a Attachment,
     ) -> AttachmentFuture<'a, Receipt> {
-        Box::pin(async move {
-            let (channel, root) = self.reply_destination(to)?;
-            let caption = text.trim();
-            if !caption.is_empty() {
-                check_text(caption, 3000)?;
-            }
-            let ticket = http::json(
-                self.client
-                    .post(format!("{}/api/files.getUploadURLExternal", self.origin))
-                    .bearer_auth(&self.token)
-                    .form(&[
-                        ("filename", attachment.filename().to_owned()),
-                        ("length", attachment.bytes().len().to_string()),
-                    ]),
-            )
-            .await?;
-            let file_id = required_id(&ticket["file_id"])?;
-            let target = ticket["upload_url"]
-                .as_str()
-                .and_then(|url| file_endpoint(url, "/upload/v1/"))
-                .ok_or(Error::Payload)?;
-            // The upload URL already authorizes the raw bytes. Never send the bot
-            // token to the file upload endpoint, or follow a redirect there.
-            let response = http::checked(
-                self.client
-                    .post(self.file_request_url(&target)?)
-                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                    .body(attachment.bytes().to_vec()),
-            )
-            .await?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(Error::Payload);
-            }
+        Box::pin(self.send_file(to, text, attachment, false))
+    }
 
-            let mut completion = json!({
-                "files": [{"id": file_id, "title": attachment.filename()}],
-                "channel_id": channel,
-                "thread_ts": root,
-            });
-            if !caption.is_empty() {
-                // A plain-text Block Kit section avoids interpreting agent text
-                // as mentions or formatting. The API takes blocks as a JSON string.
-                completion["blocks"] = json!([{
-                    "type": "section",
-                    "text": {"type": "plain_text", "text": caption}
-                }])
-                .to_string()
-                .into();
-            }
-            let result = http::json(
-                self.client
-                    .post(format!("{}/api/files.completeUploadExternal", self.origin))
-                    .bearer_auth(&self.token)
-                    .json(&completion),
-            )
-            .await?;
-            if result["files"].get(0).and_then(|file| file["id"].as_str()) != Some(file_id) {
-                return Err(Error::Payload);
-            }
-            // Slack confirms a file ID rather than a message timestamp. This
-            // receipt is an upload confirmation, not an editable chat reply.
-            Ok(Receipt {
-                message_id: file_id.into(),
-            })
+    fn reply_with_attachment_in_context<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a str,
+        attachment: &'a Attachment,
+    ) -> AttachmentFuture<'a, Receipt> {
+        Box::pin(self.send_file(
+            to,
+            text,
+            attachment,
+            to.context() == crate::ChatContext::Main,
+        ))
+    }
+}
+
+impl Slack {
+    async fn send_file(
+        &self,
+        to: &Message,
+        text: &str,
+        attachment: &Attachment,
+        top_level: bool,
+    ) -> Result<Receipt, Error> {
+        let (channel, root) = self.reply_destination(to)?;
+        let caption = text.trim();
+        if !caption.is_empty() {
+            check_text(caption, 3000)?;
+        }
+        let ticket = http::json(
+            self.client
+                .post(format!("{}/api/files.getUploadURLExternal", self.origin))
+                .bearer_auth(&self.token)
+                .form(&[
+                    ("filename", attachment.filename().to_owned()),
+                    ("length", attachment.bytes().len().to_string()),
+                ]),
+        )
+        .await?;
+        let file_id = required_id(&ticket["file_id"])?;
+        let target = ticket["upload_url"]
+            .as_str()
+            .and_then(|url| file_endpoint(url, "/upload/v1/"))
+            .ok_or(Error::Payload)?;
+        // The upload URL already authorizes the raw bytes. Never send the bot
+        // token to the file upload endpoint, or follow a redirect there.
+        let response = http::checked(
+            self.client
+                .post(self.file_request_url(&target)?)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(attachment.bytes().to_vec()),
+        )
+        .await?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Error::Payload);
+        }
+
+        let mut completion = json!({
+            "files": [{"id": file_id, "title": attachment.filename()}],
+            "channel_id": channel,
+        });
+        if !top_level {
+            completion["thread_ts"] = json!(root);
+        }
+        if !caption.is_empty() {
+            // A plain-text Block Kit section avoids interpreting agent text
+            // as mentions or formatting. The API takes blocks as a JSON string.
+            completion["blocks"] = json!([{
+                "type": "section",
+                "text": {"type": "plain_text", "text": caption}
+            }])
+            .to_string()
+            .into();
+        }
+        let result = http::json(
+            self.client
+                .post(format!("{}/api/files.completeUploadExternal", self.origin))
+                .bearer_auth(&self.token)
+                .json(&completion),
+        )
+        .await?;
+        if result["files"].get(0).and_then(|file| file["id"].as_str()) != Some(file_id) {
+            return Err(Error::Payload);
+        }
+        // Slack confirms a file ID rather than a message timestamp. This
+        // receipt is an upload confirmation, not an editable chat reply.
+        Ok(Receipt {
+            message_id: file_id.into(),
         })
     }
 }
@@ -389,7 +417,7 @@ impl crate::Typing for Slack {
 
 impl Reply for Slack {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        self.send_reply(to, text, false).await
+        self.send_reply(to, text, false, false).await
     }
 
     #[cfg(feature = "formatting")]
@@ -401,7 +429,24 @@ impl Reply for Slack {
         if text.provider() != Provider::Slack {
             return Err(Error::WrongDestination);
         }
-        self.send_reply(to, text.body(), true).await
+        self.send_reply(to, text.body(), true, false).await
+    }
+
+    async fn reply_formatted_in_context(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Slack {
+            return Err(Error::WrongDestination);
+        }
+        self.send_reply(
+            to,
+            text.body(),
+            true,
+            to.context() == crate::ChatContext::Main,
+        )
+        .await
     }
 
     #[cfg(feature = "formatting")]
@@ -471,7 +516,13 @@ impl Slack {
         Ok(target.clone())
     }
 
-    async fn send_reply(&self, to: &Message, text: &str, mrkdwn: bool) -> Result<Receipt, Error> {
+    async fn send_reply(
+        &self,
+        to: &Message,
+        text: &str,
+        mrkdwn: bool,
+        top_level: bool,
+    ) -> Result<Receipt, Error> {
         let (channel, root) = self.reply_destination(to)?;
         check_text(text, 4000)?;
         // Encode Slack's control characters so reply text cannot become
@@ -486,8 +537,11 @@ impl Slack {
                 .replace('>', "&gt;");
             &escaped
         };
-        let body = json!({"channel":channel,"thread_ts":root,"text":text,
+        let mut body = json!({"channel":channel,"text":text,
             "mrkdwn":mrkdwn,"parse":"none","link_names":false,"unfurl_links":false,"unfurl_media":false});
+        if !top_level {
+            body["thread_ts"] = json!(root);
+        }
         let value = http::json(
             self.client
                 .post(format!("{}/api/chat.postMessage", self.origin))
@@ -584,6 +638,9 @@ mod tests {
         .enumerate()
         {
             let mut input = fixture();
+            if index == 1 {
+                input["event"].as_object_mut().unwrap().remove("thread_ts");
+            }
             input["event"]["subtype"] = "file_share".into();
             input["event"]["text"] = "".into();
             input["event"]["files"] = json!([{
@@ -607,7 +664,7 @@ mod tests {
             assert_eq!(attachment.bytes(), expected);
             let caption = if index == 0 { "Image <@U50>" } else { "" };
             assert_eq!(
-                bot.reply_with_attachment(&incoming, caption, &attachment)
+                bot.reply_with_attachment_in_context(&incoming, caption, &attachment)
                     .await
                     .unwrap()
                     .message_id,
@@ -633,7 +690,11 @@ mod tests {
             assert_eq!(headers["authorization"], "Bearer xoxb-test");
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["channel_id"], "C40");
-            assert_eq!(body["thread_ts"], "168000.0001");
+            if index == 0 {
+                assert_eq!(body["thread_ts"], "168000.0001");
+            } else {
+                assert!(body.get("thread_ts").is_none());
+            }
             assert_eq!(body["files"][0]["id"], "F40");
             if index == 0 {
                 let blocks: Value = serde_json::from_str(body["blocks"].as_str().unwrap()).unwrap();
@@ -644,6 +705,33 @@ mod tests {
             }
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_context_posts_in_the_main_channel_without_creating_a_thread() {
+        let (url, calls) = server(vec![(
+            200,
+            "",
+            json!({"ok": true, "ts":"168000.0003"}).to_string(),
+        )]);
+        let mut bot = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
+        bot.origin = url;
+        let mut payload = fixture();
+        payload["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("thread_ts");
+        let Ingress::Message(event) = event(&bot, payload).unwrap() else {
+            panic!("missing main-channel event")
+        };
+        assert_eq!(event.context(), crate::ChatContext::Main);
+        crate::Chat::respond_in_context(&bot, &event, "**Hello**")
+            .await
+            .unwrap();
+        let call = calls.recv().unwrap();
+        assert!(call.request.starts_with("POST /api/chat.postMessage "));
+        assert_eq!(call.body["channel"], "C40");
+        assert!(call.body.get("thread_ts").is_none());
     }
 
     #[tokio::test]
@@ -661,6 +749,10 @@ mod tests {
         assert_eq!(incoming.event_id(), "Ev30");
         assert_eq!(incoming.conversation_id(), "C40");
         assert_eq!(incoming.thread_id(), Some("168000.0001"));
+        assert_eq!(
+            incoming.context(),
+            crate::ChatContext::Thread("168000.0001")
+        );
         let different = Slack::new("xoxb-other", "test-signing-key", "T11", "A20").unwrap();
         assert_eq!(
             different.reply(&incoming, "blocked").await,
@@ -766,6 +858,7 @@ mod tests {
             panic!("missing root");
         };
         assert_eq!(incoming.thread_id(), Some("168000.0002"));
+        assert_eq!(incoming.context(), crate::ChatContext::Main);
         root["event"]["bot_id"] = json!("B90");
         assert!(matches!(event(&bot, root).unwrap(), Ingress::Ignored));
     }

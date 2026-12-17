@@ -16,6 +16,22 @@ pub trait Chat: Send + Sync {
     /// chat. Existing callers can still use [Reply::reply] for plain text.
     fn respond<'a>(&'a self, to: &'a Message, agent_text: &'a str) -> ChatOperation<'a, Receipt>;
 
+    /// Respond on the same surface the message came from. A main-channel
+    /// message stays in main chat; a thread reply stays in that exact thread.
+    /// Unlike [Self::respond], this does not start a new Slack/Mattermost thread.
+    fn respond_in_context<'a>(
+        &'a self,
+        to: &'a Message,
+        agent_text: &'a str,
+    ) -> ChatOperation<'a, Receipt> {
+        Box::pin(async move {
+            if to.context() == crate::ChatContext::Unknown {
+                return Err(Error::Unsupported);
+            }
+            self.respond(to, agent_text).await
+        })
+    }
+
     /// Display a tool call with a consistent icon and status. The app can
     /// share a command preview without sharing stdout/stderr. Output appears
     /// only if the caller explicitly includes it in `preview`.
@@ -61,6 +77,20 @@ impl<T: Reply + Typing + Send + Sync> Chat for T {
         Box::pin(async move {
             let text = format::render(to.provider(), agent_text);
             self.reply_formatted(to, &text).await
+        })
+    }
+
+    fn respond_in_context<'a>(
+        &'a self,
+        to: &'a Message,
+        agent_text: &'a str,
+    ) -> ChatOperation<'a, Receipt> {
+        Box::pin(async move {
+            if to.context() == crate::ChatContext::Unknown {
+                return Err(Error::Unsupported);
+            }
+            let text = format::render(to.provider(), agent_text);
+            self.reply_formatted_in_context(to, &text).await
         })
     }
 
