@@ -26,7 +26,9 @@ process. It uses no agent runtime or other Soulsteads service.
    ```
 
    Look for **pong after restart** as a reply to your original `ping`. The app
-   prints Telegram's message ID after the API accepts the reply.
+   prints Telegram's message ID after the API accepts the reply. Use
+   `respond_to_sealed` to format raw agent Markdown after a restart, or
+   `reply_to_sealed` when the reply should be plain text.
 
 ## What the app owns
 
