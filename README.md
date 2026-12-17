@@ -48,7 +48,8 @@ Pin a reviewed commit with `rev` for repeatable builds. Start from a provider
 example above or see [running a connector](docs/OPERATING.md) for the shared
 handler pattern. The [two-provider example](tests/multi_provider.rs) shows
 Slack and WhatsApp sharing one handler without mixing up their installations
-or reply destinations.
+or reply destinations. To reply from a later process, see the
+[restart-safe Telegram example](docs/DEFERRED.md).
 
 The test suite uses local HTTP and WebSocket fixtures to check authentication,
 message intake, and exact reply routing across all six connectors. This is

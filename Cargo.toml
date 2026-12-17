@@ -14,7 +14,7 @@ mattermost = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungsteni
 matrix = ["dep:reqwest", "dep:serde_json", "dep:uuid"]
 whatsapp = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 discord = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
-telegram = ["dep:reqwest", "dep:serde_json"]
+telegram = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 slack = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 
 [dependencies]
@@ -60,3 +60,7 @@ required-features = ["mattermost"]
 [[test]]
 name = "multi_provider"
 required-features = ["slack", "whatsapp"]
+
+[[example]]
+name = "telegram_deferred"
+required-features = ["telegram"]
