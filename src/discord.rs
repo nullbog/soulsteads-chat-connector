@@ -15,7 +15,9 @@ use tokio_tungstenite::{
     tungstenite::{Message as Frame, protocol::WebSocketConfig},
 };
 
+mod attachments;
 mod listener;
+pub(crate) use attachments::DiscordAttachment;
 pub use listener::{GapReason, Listener, ListenerError, ListenerEvent};
 
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -327,6 +329,7 @@ impl Reply for Discord {
                 bot,
                 channel,
                 message,
+                ..
             } if bot == &self.bot_id => (channel, message),
             _ => return Err(Error::WrongDestination),
         };
@@ -437,7 +440,11 @@ fn message(d: &Value, bot_id: &str, scope: Scope) -> Option<Message> {
     let channel = id(&d["channel_id"])?;
     let event = id(&d["id"])?;
     let text = d["content"].as_str()?;
-    if sender == bot_id || text.trim().is_empty() {
+    let attachment = d["attachments"]
+        .as_array()
+        .and_then(|files| files.first())
+        .and_then(DiscordAttachment::parse);
+    if sender == bot_id || (text.trim().is_empty() && attachment.is_none()) {
         return None;
     }
     Some(Message {
@@ -453,6 +460,7 @@ fn message(d: &Value, bot_id: &str, scope: Scope) -> Option<Message> {
             bot: bot_id.into(),
             channel: channel.into(),
             message: event.into(),
+            attachment,
         }),
     })
 }

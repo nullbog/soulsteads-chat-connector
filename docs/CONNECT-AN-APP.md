@@ -40,3 +40,6 @@ interface if you intentionally don't want the Markdown translator.
 resume. The app sees a normal message or an explicit gap, not a WebSocket
 packet. Other providers use the setup guides for their own inbound delivery.
 See [formatting](FORMATTING.md) and [typing](TYPING.md) for provider limits.
+
+Use [`AttachmentChat`](ATTACHMENTS.md) when your handler also needs to receive
+images or files and return artifacts. It includes all `Chat` operations.

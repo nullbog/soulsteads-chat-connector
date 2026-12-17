@@ -82,7 +82,7 @@ fn same_installation(a: &Message, b: &Message) -> bool {
         #[cfg(feature = "matrix")]
         (Matrix { connector: a, .. }, Matrix { connector: b, .. }) => std::sync::Arc::ptr_eq(a, b),
         #[cfg(feature = "web")]
-        (Web { session: a }, Web { session: b }) => std::sync::Arc::ptr_eq(a, b),
+        (Web { session: a, .. }, Web { session: b, .. }) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
     }
 }

@@ -356,3 +356,96 @@ async fn native_edit_patches_only_text_on_the_original_site_and_thread() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn file_only_post_and_native_file_reply_preserve_thread() {
+    use crate::AttachmentChat;
+    const FILE: &str = "ffffffffffffffffffffffffff";
+    const UPLOADED: &str = "hhhhhhhhhhhhhhhhhhhhhhhhhh";
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}/mattermost/", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let info = http_call(
+                &mut tcp,
+                "200 OK",
+                json!({
+                    "id":FILE, "post_id":POST, "name":"report.txt", "size":6
+                }),
+            )
+            .await;
+            auth(&info);
+            assert!(
+                info.line
+                    .starts_with(&format!("GET /mattermost/api/v4/files/{FILE}/info "))
+            );
+
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let download = http_call(&mut tcp, "200 OK", json!("test")).await;
+            auth(&download);
+            assert!(
+                download
+                    .line
+                    .starts_with(&format!("GET /mattermost/api/v4/files/{FILE} "))
+            );
+
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let upload = http_call(
+                &mut tcp,
+                "201 Created",
+                json!({
+                    "file_infos":[{"id":UPLOADED}]
+                }),
+            )
+            .await;
+            auth(&upload);
+            assert!(upload.line.starts_with(&format!(
+                "POST /mattermost/api/v4/files?channel_id={CHANNEL}&filename=report.txt "
+            )));
+            assert_eq!(upload.body, b"\"test\"");
+
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let reply = http_call(
+                &mut tcp,
+                "201 Created",
+                json!({
+                    "id":REPLY, "channel_id":CHANNEL, "root_id":ROOT
+                }),
+            )
+            .await;
+            auth(&reply);
+            assert!(
+                reply
+                    .line
+                    .starts_with("POST /mattermost/api/v4/posts?silent=true ")
+            );
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "channel_id":CHANNEL,"root_id":ROOT,"message":"","file_ids":[UPLOADED]
+                })
+            );
+        });
+        let bot = Mattermost::new(&site, TOKEN, BOT).unwrap();
+        let mut file_post = post(ROOT);
+        file_post["message"] = json!("");
+        file_post["file_ids"] = json!([FILE]);
+        let event = posted(&envelope(file_post), bot.api.as_str(), BOT).unwrap();
+        assert_eq!(event.thread_id(), Some(ROOT));
+        let file = bot.receive_attachment(&event).await.unwrap().unwrap();
+        assert_eq!(file.filename(), "report.txt");
+        assert_eq!(file.bytes(), b"\"test\"");
+        assert_eq!(
+            bot.reply_with_attachment(&event, "", &file)
+                .await
+                .unwrap()
+                .message_id,
+            REPLY
+        );
+        fixture.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

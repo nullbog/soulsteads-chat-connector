@@ -18,7 +18,10 @@
     <p id="typing" role="status" hidden>The agent is typing…</p>
     <form id="composer">
       <label for="message">Message</label>
-      <textarea id="message" rows="3" maxlength="4096" required></textarea>
+      <textarea id="message" rows="3" maxlength="4096"></textarea>
+      <label for="file">Attach a file <small>(optional, up to 2 MiB)</small></label>
+      <input type="file" id="file">
+      <button type="button" id="remove-file" hidden>Remove file</button>
       <button type="submit">Send</button>
     </form>
     <p id="status" role="status"></p>

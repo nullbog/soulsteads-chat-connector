@@ -5,6 +5,7 @@ and its Chromium browser first, or set CHROMIUM_EXECUTABLE explicitly.
 """
 
 import argparse
+from base64 import b64decode
 import os
 from pathlib import Path
 import re
@@ -29,12 +30,12 @@ with subprocess.Popen([binary], env=env, stderr=subprocess.PIPE, text=True, star
                 errors=[]
                 p.on("pageerror",lambda error: errors.append(str(error)))
                 p.goto(base)
-                expect(p.locator('article[data-role="assistant"]')).to_have_count(index * 2)
-                previous=index * 2
+                expect(p.locator('article[data-role="assistant"]')).to_have_count(index * 4)
+                previous=index * 4
                 replies=p.locator('article[data-role="assistant"]')
                 value=f"<b>plain {width}</b>"
                 p.locator("#message").fill(value)
-                p.locator('#composer button').click()
+                p.get_by_role("button", name="Send").click()
                 p.locator("#typing").wait_for(state="visible")
                 tool=replies.nth(previous)
                 expect(tool).to_contain_text("Terminal — running")
@@ -60,8 +61,48 @@ with subprocess.Popen([binary], env=env, stderr=subprocess.PIPE, text=True, star
                 p.get_by_text("The local demo received your message.",exact=False).nth(index).wait_for()
                 expect(replies).to_have_count(previous+2)
                 expect(p.locator(f'article[data-id="{tool_id}"]')).to_contain_text("Terminal — completed")
+                payload = bytes([0, 127, 128, 255]) + f"fixture {width}".encode()
+                p.locator("#file").set_input_files({
+                    "name": "too-big.bin", "mimeType": "application/octet-stream",
+                    "buffer": bytes(2 * 1024 * 1024 + 1),
+                })
+                p.get_by_role("button", name="Send").click()
+                expect(p.locator("#status")).to_have_text("Choose a file up to 2 MiB.")
+                expect(replies).to_have_count(previous + 2)
+                p.get_by_role("button", name="Remove file").click()
+                expect(p.locator("#file")).to_have_value("")
+                p.locator("#file").set_input_files({
+                    "name": "sample file.bin", "mimeType": "application/octet-stream",
+                    "buffer": payload,
+                })
+                p.get_by_role("button", name="Send").click()
+                expect(replies).to_have_count(previous + 3)
+                expect(p.locator("#file")).to_have_value("")
+                incoming = p.locator('article[data-role="user"]').last
+                expect(incoming.get_by_role("link", name=f"sample file.bin ({len(payload)} bytes)")).to_be_visible()
+                with p.expect_download() as file_return:
+                    replies.last.get_by_role("link", name=f"sample file.bin ({len(payload)} bytes)").click()
+                assert file_return.value.suggested_filename == "sample file.bin"
+                assert file_return.value.path().read_bytes() == payload
+                png = b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+                    "nGP4n6DwHwAGYAJ/t9do/QAAAABJRU5ErkJggg=="
+                )
+                p.locator("#file").set_input_files({
+                    "name": "fixture.png", "mimeType": "image/png", "buffer": png,
+                })
+                p.get_by_role("button", name="Send").click()
+                expect(replies).to_have_count(previous + 4)
+                image_link = replies.last.get_by_role("link", name=f"fixture.png ({len(png)} bytes)")
+                with p.expect_download() as image_return:
+                    image_link.click()
+                assert image_return.value.suggested_filename == "fixture.png"
+                assert image_return.value.path().read_bytes() == png
+                p.reload()
+                expect(replies).to_have_count(previous + 4)
+                expect(image_link).to_be_visible()
                 assert not errors
-                print(f"{width}x{height}: typing, in-place tool status with hidden input/output, formatted single reply, literal inbound text, refresh and layout passed",flush=True)
+                print(f"{width}x{height}: typing, in-place tool status with hidden input/output, formatted single reply, literal inbound text, refresh, layout, and image and binary file upload/download passed",flush=True)
                 ctx.close()
             browser.close()
     finally:

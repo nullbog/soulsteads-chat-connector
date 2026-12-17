@@ -1,4 +1,7 @@
 //! Official WhatsApp Business Cloud API, using Meta's signed Webhooks.
+mod media;
+pub(crate) use media::WhatsAppAttachment;
+
 use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
 use hmac::{Hmac, Mac};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -123,20 +126,17 @@ impl WhatsApp {
                     continue;
                 }
                 for item in array(&value["messages"]) {
-                    if item["type"] != "text"
-                        || !item["group_id"].is_null()
+                    if !item["group_id"].is_null()
                         || !item["context"]["group_id"].is_null()
                         || (!item["recipient_type"].is_null()
                             && item["recipient_type"] != "individual")
                     {
                         continue;
                     }
-                    let (Some(contact), Some(message), Some(text)) = (
+                    let (Some(contact), Some(message), Some((text, attachment))) = (
                         sender(item),
                         item["id"].as_str().filter(|s| message_id(s)),
-                        item["text"]["body"].as_str().filter(|s| {
-                            !s.trim().is_empty() && s.encode_utf16().take(4097).count() <= 4096
-                        }),
+                        media::parse(item),
                     ) else {
                         continue;
                     };
@@ -155,6 +155,7 @@ impl WhatsApp {
                             phone: self.phone.clone(),
                             contact: contact.into(),
                             message: message.into(),
+                            attachment,
                         }),
                     });
                 }
@@ -213,23 +214,51 @@ impl WhatsApp {
 
 impl Reply for WhatsApp {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        let (contact, message) = match to.destination.as_ref() {
-            Destination::WhatsApp {
-                account,
-                phone,
-                contact,
-                message,
-            } if account == &self.account && phone == &self.phone => (contact, message),
-            _ => return Err(Error::WrongDestination),
-        };
+        let (contact, message, _) = self.route(to)?;
         check_text(text, 4096)?;
-        let mut payload = json!({
+        let payload = json!({
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
             "context": {"message_id": message},
             "type": "text",
             "text": {"body": text, "preview_url": false},
         });
+        self.send_message(contact, payload).await
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::WhatsApp {
+            return Err(Error::WrongDestination);
+        }
+        self.reply(to, text.body()).await
+    }
+}
+
+impl WhatsApp {
+    fn route<'a>(
+        &self,
+        to: &'a Message,
+    ) -> Result<(&'a str, &'a str, Option<&'a WhatsAppAttachment>), Error> {
+        match to.destination.as_ref() {
+            Destination::WhatsApp {
+                account,
+                phone,
+                contact,
+                message,
+                attachment,
+            } if account == &self.account && phone == &self.phone => {
+                Ok((contact, message, attachment.as_ref()))
+            }
+            _ => Err(Error::WrongDestination),
+        }
+    }
+
+    async fn send_message(&self, contact: &str, mut payload: Value) -> Result<Receipt, Error> {
         // Meta expects user IDs in 'recipient', phone numbers in 'to'. Use
         // exactly one; an ordinary phone number takes precedence if both exist.
         let recipient_key = if business_user_id(contact) {
@@ -252,18 +281,6 @@ impl Reply for WhatsApp {
         Ok(Receipt {
             message_id: id.into(),
         })
-    }
-
-    #[cfg(feature = "formatting")]
-    async fn reply_formatted(
-        &self,
-        to: &Message,
-        text: &crate::format::FormattedText,
-    ) -> Result<Receipt, Error> {
-        if text.provider() != Provider::WhatsApp {
-            return Err(Error::WrongDestination);
-        }
-        self.reply(to, text.body()).await
     }
 }
 

@@ -1,5 +1,5 @@
 use soulsteads_chat::{
-    AgentEvent, ToolDisplay, ToolUpdate, Turn, format::ToolStatus, web::WebChat,
+    AgentEvent, AttachmentChat, ToolDisplay, ToolUpdate, Turn, format::ToolStatus, web::WebChat,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -17,6 +17,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This fixture does not run any tools, call an agent, or access the network.
     tokio::spawn(async move {
         while let Some(message) = inbox.recv().await {
+            if message.attachment().is_some() {
+                // The fixture returns the bytes; it neither opens nor executes them.
+                let result = async {
+                    let file = chat
+                        .receive_attachment(&message)
+                        .await?
+                        .ok_or(soulsteads_chat::Error::Payload)?;
+                    chat.reply_with_attachment(
+                        &message,
+                        "The local demo received your file.",
+                        &file,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("Could not return fixture file: {error}");
+                }
+                continue;
+            }
             let mut turn = Turn::new(&chat, &message, ToolDisplay::default());
             let _ = turn.handle(AgentEvent::Typing).await;
             tokio::time::sleep(std::time::Duration::from_millis(650)).await;

@@ -1,5 +1,7 @@
 //! Mattermost bot transport for authenticated WebSocket posts and REST replies.
+mod attachments;
 use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+pub(crate) use attachments::MattermostAttachment;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Url, header::HeaderValue};
 use serde_json::{Value, json};
@@ -173,6 +175,7 @@ impl crate::Typing for Mattermost {
                 bot,
                 channel,
                 root,
+                ..
             } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
             _ => return Err(Error::WrongDestination),
         };
@@ -227,6 +230,7 @@ impl Reply for Mattermost {
                 bot,
                 channel,
                 root,
+                ..
             } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
             _ => return Err(Error::WrongDestination),
         };
@@ -265,6 +269,7 @@ impl Mattermost {
                 bot,
                 channel,
                 root,
+                ..
             } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
             _ => return Err(Error::WrongDestination),
         };
@@ -326,7 +331,8 @@ fn posted(packet: &Value, origin: &str, bot: &str) -> Option<Message> {
         _ => return None,
     };
     let text = post["message"].as_str()?;
-    if sender == bot || text.trim().is_empty() {
+    let attachment = MattermostAttachment::parse(&post);
+    if sender == bot || (attachment.is_none() && text.trim().is_empty()) {
         return None;
     }
     if packet["broadcast"]["channel_id"]
@@ -347,6 +353,7 @@ fn posted(packet: &Value, origin: &str, bot: &str) -> Option<Message> {
             bot: bot.into(),
             channel: channel.into(),
             root: root.into(),
+            attachment,
         }),
     })
 }

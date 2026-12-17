@@ -114,6 +114,7 @@ fn incoming() -> Message {
             chat: -100,
             message: 12,
             topic: Some(8),
+            attachment: None,
         }),
     }
 }

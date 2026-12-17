@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 use std::future::Future;
 
+mod attachment;
+pub use attachment::{Attachment, AttachmentInfo, MAX_ATTACHMENT_BYTES};
+#[cfg(feature = "formatting")]
+pub use attachment::{AttachmentChat, AttachmentFuture};
+
 #[cfg(feature = "formatting")]
 mod chat;
 #[cfg(feature = "formatting")]
@@ -97,13 +102,17 @@ pub struct Message {
 #[derive(Clone, Debug)]
 enum Destination {
     #[cfg(feature = "web")]
-    Web { session: std::sync::Arc<()> },
+    Web {
+        session: std::sync::Arc<()>,
+        attachment: Option<Attachment>,
+    },
     #[cfg(feature = "mattermost")]
     Mattermost {
         origin: String,
         bot: String,
         channel: String,
         root: String,
+        attachment: Option<crate::mattermost::MattermostAttachment>,
     },
     #[cfg(feature = "matrix")]
     Matrix {
@@ -111,6 +120,7 @@ enum Destination {
         room: String,
         event: String,
         thread: Option<String>,
+        attachment: Option<crate::matrix::MatrixAttachment>,
     },
     #[cfg(feature = "whatsapp")]
     WhatsApp {
@@ -118,12 +128,14 @@ enum Destination {
         phone: String,
         contact: String,
         message: String,
+        attachment: Option<crate::whatsapp::WhatsAppAttachment>,
     },
     #[cfg(feature = "discord")]
     Discord {
         bot: String,
         channel: String,
         message: String,
+        attachment: Option<crate::discord::DiscordAttachment>,
     },
     #[cfg(feature = "telegram")]
     Telegram {
@@ -131,6 +143,7 @@ enum Destination {
         chat: i64,
         message: i64,
         topic: Option<i64>,
+        attachment: Option<crate::telegram::TelegramAttachment>,
     },
     #[cfg(feature = "slack")]
     Slack {
@@ -138,10 +151,63 @@ enum Destination {
         app: String,
         channel: String,
         root: String,
+        attachment: Option<crate::slack::SlackAttachment>,
     },
 }
 
 impl Message {
+    /// The first supported file, if one accompanied this message. No download
+    /// happens here; authorize the caller before fetching the bytes.
+    pub fn attachment(&self) -> Option<AttachmentInfo> {
+        #[cfg(any(
+            feature = "web",
+            feature = "telegram",
+            feature = "slack",
+            feature = "discord",
+            feature = "matrix",
+            feature = "mattermost",
+            feature = "whatsapp"
+        ))]
+        match self.destination.as_ref() {
+            #[cfg(feature = "web")]
+            Destination::Web { attachment, .. } => attachment.as_ref().map(Attachment::info),
+            #[cfg(feature = "telegram")]
+            Destination::Telegram { attachment, .. } => attachment
+                .as_ref()
+                .map(crate::telegram::TelegramAttachment::info),
+            #[cfg(feature = "slack")]
+            Destination::Slack { attachment, .. } => {
+                attachment.as_ref().map(crate::slack::SlackAttachment::info)
+            }
+            #[cfg(feature = "discord")]
+            Destination::Discord { attachment, .. } => attachment
+                .as_ref()
+                .map(crate::discord::DiscordAttachment::info),
+            #[cfg(feature = "matrix")]
+            Destination::Matrix { attachment, .. } => attachment
+                .as_ref()
+                .map(crate::matrix::MatrixAttachment::info),
+            #[cfg(feature = "mattermost")]
+            Destination::Mattermost { attachment, .. } => attachment
+                .as_ref()
+                .map(crate::mattermost::MattermostAttachment::info),
+            #[cfg(feature = "whatsapp")]
+            Destination::WhatsApp { attachment, .. } => attachment
+                .as_ref()
+                .map(crate::whatsapp::WhatsAppAttachment::info),
+        }
+        #[cfg(not(any(
+            feature = "web",
+            feature = "telegram",
+            feature = "slack",
+            feature = "discord",
+            feature = "matrix",
+            feature = "mattermost",
+            feature = "whatsapp"
+        )))]
+        None
+    }
+
     pub fn provider(&self) -> Provider {
         self.provider
     }
@@ -177,6 +243,8 @@ pub enum Error {
     WrongDestination,
     #[error("empty or oversized reply text")]
     TextLimit,
+    #[error("file name or size is not supported")]
+    AttachmentLimit,
     #[error("invalid provider payload")]
     Payload,
     #[error("request could not be authenticated")]

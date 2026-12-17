@@ -256,3 +256,109 @@ async fn agent_deltas_and_final_use_one_browser_reply() {
         Some("<b>Done</b>")
     );
 }
+
+#[tokio::test]
+async fn attachment_round_trip_and_early_eviction_are_bound_to_the_web_instance() {
+    let (chat, mut inbox) = WebChat::new("room").unwrap();
+    let (other, _inbox) = WebChat::new("room").unwrap();
+    let sent = Attachment::new("build report.bin", vec![0, 127, 128, 255]).unwrap();
+    let id = chat
+        .submit_with_attachment("fixture", "", sent.clone())
+        .unwrap();
+    let event = inbox.recv().await.unwrap();
+    assert!(event.text().is_empty());
+    assert_eq!(event.attachment().unwrap().filename, "build report.bin");
+    assert_eq!(
+        chat.receive_attachment(&event)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        sent.bytes()
+    );
+    assert!(matches!(
+        other.receive_attachment(&event).await,
+        Err(Error::WrongDestination)
+    ));
+    assert_eq!(
+        other.reply_with_attachment(&event, "", &sent).await,
+        Err(Error::WrongDestination)
+    );
+    let reply = chat.reply_with_attachment(&event, "", &sent).await.unwrap();
+    let id = id.parse().unwrap();
+    let reply_id = reply.message_id.parse().unwrap();
+    assert!(other.retained_attachment(id).unwrap().is_none());
+    let snapshot = chat.snapshot_after(0).unwrap();
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[1].attachment.as_ref().unwrap().size, 4);
+    assert_eq!(
+        chat.retained_attachment(reply_id).unwrap().unwrap().bytes(),
+        sent.bytes()
+    );
+    let large = Attachment::new("full.bin", vec![42; crate::MAX_ATTACHMENT_BYTES]).unwrap();
+    for _ in 0..(RETAINED_ATTACHMENT_BYTES / crate::MAX_ATTACHMENT_BYTES) {
+        chat.reply_with_attachment(&event, "", &large)
+            .await
+            .unwrap();
+    }
+    let page = chat.snapshot_after(snapshot.cursor).unwrap();
+    assert!(page.gap);
+    assert_eq!(
+        page.messages.len(),
+        RETAINED_ATTACHMENT_BYTES / crate::MAX_ATTACHMENT_BYTES
+    );
+    assert!(chat.retained_attachment(id).unwrap().is_none());
+    assert!(chat.retained_attachment(reply_id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn multipart_upload_and_download_keep_binary_bytes_off_the_transcript() {
+    let (chat, mut inbox) = WebChat::new("room").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = chat.loopback_router(addr).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let boundary = "fixture-boundary";
+    let encoded = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\noptional caption\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report & notes.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nfixture bytes\r\n--{boundary}--\r\n"
+    );
+    let submitted = request(
+        addr,
+        &format!(
+            "POST /api/uploads HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n{encoded}",
+            encoded.len()
+        ),
+    )
+    .await;
+    assert!(submitted.starts_with("HTTP/1.1 202"), "{submitted}");
+    let event = inbox.recv().await.unwrap();
+    assert_eq!(event.text(), "optional caption");
+    assert_eq!(
+        chat.receive_attachment(&event)
+            .await
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        b"fixture bytes"
+    );
+    let received = request(
+        addr,
+        &format!(
+            "GET /api/attachments/{} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+            event.event_id()
+        ),
+    )
+    .await;
+    assert!(received.starts_with("HTTP/1.1 200"), "{received}");
+    assert!(received.contains("content-type: application/octet-stream"));
+    assert!(received.contains("filename*=UTF-8''report%20%26%20notes.bin"));
+    assert!(received.ends_with("\r\n\r\nfixture bytes"));
+    let snapshot = request(
+        addr,
+        &format!("GET /api/events HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(snapshot.contains("report & notes.bin"));
+    assert!(!snapshot.contains("fixture bytes"));
+    server.abort();
+}

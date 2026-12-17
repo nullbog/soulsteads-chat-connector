@@ -46,6 +46,7 @@ impl Telegram {
                 chat,
                 message,
                 topic,
+                ..
             } if bot == &self.bot_id => (bot, chat, message, topic),
             _ => return Err(Error::WrongDestination),
         };
