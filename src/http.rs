@@ -19,7 +19,7 @@ pub(crate) fn client(timeout: Duration) -> Result<Client, Error> {
 
 /// Never attach the underlying request, URL, headers, or response body to an
 /// error: Telegram credentials are in the URL and Slack credentials in headers.
-pub(crate) async fn json(request: RequestBuilder) -> Result<Value, Error> {
+pub(crate) async fn body_json(request: RequestBuilder) -> Result<Value, Error> {
     let mut response = request.send().await.map_err(|_| Error::Transport)?;
     let status = response.status();
     if status.as_u16() == 429 {
@@ -28,7 +28,9 @@ pub(crate) async fn json(request: RequestBuilder) -> Result<Value, Error> {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok()),
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| value.ceil() as u64),
         });
     }
     if !status.is_success() {
@@ -47,7 +49,12 @@ pub(crate) async fn json(request: RequestBuilder) -> Result<Value, Error> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Payload)?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Payload)
+}
+
+#[cfg(any(feature = "slack", feature = "telegram"))]
+pub(crate) async fn json(request: RequestBuilder) -> Result<Value, Error> {
+    let value = body_json(request).await?;
     match value["ok"].as_bool() {
         Some(true) => Ok(value),
         Some(false) if value["error_code"] == 429 || value["error"] == "ratelimited" => {
