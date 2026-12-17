@@ -46,7 +46,9 @@ This repository is private. If Git can access it but Cargo can't, try
 `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build` to use your Git credentials.
 Pin a reviewed commit with `rev` for repeatable builds. Start from a provider
 example above or see [running a connector](docs/OPERATING.md) for the shared
-handler pattern.
+handler pattern. The [two-provider example](tests/multi_provider.rs) shows
+Slack and WhatsApp sharing one handler without mixing up their installations
+or reply destinations.
 
 The test suite uses local HTTP and WebSocket fixtures to check authentication,
 message intake, and exact reply routing across all six connectors. This is

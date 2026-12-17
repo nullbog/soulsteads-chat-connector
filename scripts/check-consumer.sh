@@ -9,7 +9,7 @@ fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-mkdir -p "$scratch/crate" "$scratch/consumer/src/bin"
+mkdir -p "$scratch/crate" "$scratch/consumer/src/bin" "$scratch/consumer/tests"
 tar -xzf "$1" -C "$scratch/crate" --strip-components=1
 crate="$scratch/crate"
 consumer="$scratch/consumer"
@@ -38,6 +38,7 @@ TOML
 for provider in telegram slack discord mattermost matrix whatsapp; do
     cp "$crate/examples/$provider.rs" "$consumer/src/bin/$provider.rs"
 done
+cp "$crate/tests/multi_provider.rs" "$consumer/tests/"
 # Reuse the package's locked versions; Cargo updates the root dependency graph
 # for the downstream app. No registry requests or provider accounts are needed.
 cp "$crate/Cargo.lock" "$consumer/Cargo.lock"
