@@ -52,4 +52,7 @@ cargo build --locked --features web --example web_chat
 python tests/web_browser.py target/debug/examples/web_chat
 ```
 
+The browser check feeds synthetic tool events, not shell commands. It verifies
+that the terminal notice keeps its row when it completes, that tool input and
+output stay hidden by default, and that streaming settles into one reply.
 Set `CHROMIUM_EXECUTABLE` if using an existing Chromium binary.
