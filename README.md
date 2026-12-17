@@ -16,7 +16,7 @@ conversation. No agent runtime or other Soulsteads service is required.
 | Mattermost | Bot WebSocket | Original channel and thread | [Mattermost](docs/MATTERMOST.md) |
 | Matrix | Incremental sync in joined, unencrypted rooms | Original event and thread | [Matrix](docs/MATRIX.md) |
 | WhatsApp | Signed Business Cloud API webhook | Quoted reply to the original one-to-one contact | [WhatsApp Business](docs/WHATSAPP.md) |
-| Web chat | Optional in-process browser transport | Original app-owned conversation | [Web chat](docs/WEB.md) |
+| Web chat | Optional in-process provider API | Original app-owned room or thread | [Web chat](docs/WEB.md) |
 
 ## Try it
 
@@ -38,6 +38,8 @@ Use [one shared API](docs/CONNECT-AN-APP.md) for agent replies, tool activity,
 and typing. The connector translates Markdown for the app that will display it.
 [Feed it an agent turn](docs/TURNS.md) to group and update tool activity.
 Use [the attachment API](docs/ATTACHMENTS.md) to receive files and send artifacts.
+[Room and interaction rules](docs/ACCESS.md) keep main chats, threads,
+and privileged operations separate.
 
 Each provider yields a shared `Message` and implements `Reply`. The original
 destination is attached to the message, so a reply cannot be redirected using

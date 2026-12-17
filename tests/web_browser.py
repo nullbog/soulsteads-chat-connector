@@ -1,6 +1,6 @@
-"""Account-free browser check for the standalone browser connector.
+"""Account-free browser check for the browser provider API.
 
-Build the web_chat example, then pass its executable path. Install Playwright
+Build the web_provider_fixture example, then pass its executable path. Install Playwright
 and its Chromium browser first, or set CHROMIUM_EXECUTABLE explicitly.
 """
 

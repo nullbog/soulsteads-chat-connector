@@ -1,6 +1,5 @@
 //! Optional in-memory browser chat transport. The hosting application owns
 //! authentication, session routing, and any durable history or job state.
-mod loopback;
 
 use crate::format::{FormattedText, Syntax};
 use crate::{
@@ -31,6 +30,7 @@ pub struct WebChat {
 
 struct Inner {
     conversation_id: String,
+    thread_id: Option<String>,
     binding: Arc<()>,
     inbound: mpsc::Sender<Message>,
     state: Mutex<State>,
@@ -115,14 +115,33 @@ pub struct Snapshot {
 }
 
 impl WebChat {
-    /// Create one app-owned conversation. The receiver is bounded; applications
-    /// should consume it continuously and handle backpressure at their ingress.
-    /// The ID is for app bookkeeping; it does not authorize a reply or join.
+    /// Create a provider for the main timeline of an app-owned conversation.
+    /// The receiver is bounded; consume it continuously and handle backpressure
+    /// at ingress. The conversation ID does not authorize a reply or join.
     pub fn new(
         conversation_id: impl Into<String>,
     ) -> Result<(Self, mpsc::Receiver<Message>), Error> {
-        let conversation_id = conversation_id.into();
-        if !valid_identifier(&conversation_id) {
+        Self::create(conversation_id.into(), None)
+    }
+
+    /// Create a provider for a thread selected by the host. The provider state,
+    /// queue, and cursors are separate from the room's main timeline and from
+    /// other threads. Even identical IDs on separately created instances do
+    /// not make their message or reply handles interchangeable.
+    pub fn for_thread(
+        conversation_id: impl Into<String>,
+        thread_id: impl Into<String>,
+    ) -> Result<(Self, mpsc::Receiver<Message>), Error> {
+        Self::create(conversation_id.into(), Some(thread_id.into()))
+    }
+
+    fn create(
+        conversation_id: String,
+        thread_id: Option<String>,
+    ) -> Result<(Self, mpsc::Receiver<Message>), Error> {
+        if !valid_identifier(&conversation_id)
+            || thread_id.as_deref().is_some_and(|id| !valid_identifier(id))
+        {
             return Err(Error::Configuration);
         }
         let (inbound, receiver) = mpsc::channel(INBOX_LIMIT);
@@ -130,6 +149,7 @@ impl WebChat {
             Self {
                 inner: Arc::new(Inner {
                     conversation_id,
+                    thread_id,
                     binding: Arc::new(()),
                     inbound,
                     state: Mutex::default(),
@@ -180,7 +200,7 @@ impl WebChat {
             event_id: event_id.clone(),
             sender_id: sender_id.into(),
             conversation_id: self.inner.conversation_id.clone(),
-            thread_id: None,
+            thread_id: self.inner.thread_id.clone(),
             text: text.clone(),
             destination: Box::new(Destination::Web {
                 session: self.inner.binding.clone(),

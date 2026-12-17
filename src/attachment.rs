@@ -141,6 +141,22 @@ pub trait AttachmentChat: Chat {
     ) -> AttachmentFuture<'a, Receipt> {
         Box::pin(std::future::ready(Err(Error::Unsupported)))
     }
+
+    /// Send a file in the inbound context without creating a new thread on
+    /// Slack or Mattermost. Never falls back from a thread to the main chat.
+    fn reply_with_attachment_in_context<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a str,
+        attachment: &'a Attachment,
+    ) -> AttachmentFuture<'a, Receipt> {
+        Box::pin(async move {
+            if to.context() == crate::ChatContext::Unknown {
+                return Err(Error::Unsupported);
+            }
+            self.reply_with_attachment(to, text, attachment).await
+        })
+    }
 }
 
 #[cfg(test)]

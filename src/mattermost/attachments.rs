@@ -106,59 +106,84 @@ impl AttachmentChat for Mattermost {
         text: &'a str,
         attachment: &'a Attachment,
     ) -> AttachmentFuture<'a, Receipt> {
-        Box::pin(async move {
-            let (channel, root) = match to.destination.as_ref() {
-                Destination::Mattermost {
-                    origin,
-                    bot,
-                    channel,
-                    root,
-                    ..
-                } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
-                _ => return Err(Error::WrongDestination),
-            };
-            let text = text.replace('@', "@\u{200b}");
-            if !text.is_empty() {
-                check_text(&text, REPLY_LIMIT)?;
-            }
-            // Mattermost >= 4.8 accepts binary upload with these query
-            // parameters. Upload first, then create the exact-thread post.
-            let result = http::body_json(
-                self.client
-                    .post(self.endpoint(&["files"]))
-                    .query(&[
-                        ("channel_id", channel.as_str()),
-                        ("filename", attachment.filename()),
-                    ])
-                    .header(reqwest::header::AUTHORIZATION, self.auth.clone())
-                    .header(reqwest::header::CONTENT_TYPE, attachment.content_type())
-                    .body(attachment.bytes().to_vec()),
-            )
-            .await?;
-            let file = result["file_infos"]
-                .as_array()
-                .filter(|items| items.len() == 1)
-                .and_then(|items| id(&items[0]["id"]))
-                .ok_or(Error::Payload)?;
-            let result = http::body_json(
-                self.client
-                    .post(self.endpoint(&["posts"]))
-                    .query(&[("silent", "true")])
-                    .header(reqwest::header::AUTHORIZATION, self.auth.clone())
-                    .json(&json!({
-                        "channel_id": channel,
-                        "root_id": root,
-                        "message": text,
-                        "file_ids": [file]
-                    })),
-            )
-            .await?;
-            if id(&result["channel_id"]) != Some(channel) || id(&result["root_id"]) != Some(root) {
-                return Err(Error::WrongDestination);
-            }
-            Ok(Receipt {
-                message_id: id(&result["id"]).ok_or(Error::Payload)?.into(),
-            })
+        Box::pin(self.send_file(to, text, attachment, false))
+    }
+
+    fn reply_with_attachment_in_context<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a str,
+        attachment: &'a Attachment,
+    ) -> AttachmentFuture<'a, Receipt> {
+        Box::pin(self.send_file(
+            to,
+            text,
+            attachment,
+            to.context() == crate::ChatContext::Main,
+        ))
+    }
+}
+
+impl Mattermost {
+    async fn send_file(
+        &self,
+        to: &Message,
+        text: &str,
+        attachment: &Attachment,
+        top_level: bool,
+    ) -> Result<Receipt, Error> {
+        let (channel, root) = match to.destination.as_ref() {
+            Destination::Mattermost {
+                origin,
+                bot,
+                channel,
+                root,
+                ..
+            } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
+            _ => return Err(Error::WrongDestination),
+        };
+        let root = if top_level { "" } else { root };
+        let text = text.replace('@', "@\u{200b}");
+        if !text.is_empty() {
+            check_text(&text, REPLY_LIMIT)?;
+        }
+        // Mattermost >= 4.8 accepts binary upload with these query
+        // parameters. Upload first, then create the exact-thread post.
+        let result = http::body_json(
+            self.client
+                .post(self.endpoint(&["files"]))
+                .query(&[
+                    ("channel_id", channel.as_str()),
+                    ("filename", attachment.filename()),
+                ])
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+                .header(reqwest::header::CONTENT_TYPE, attachment.content_type())
+                .body(attachment.bytes().to_vec()),
+        )
+        .await?;
+        let file = result["file_infos"]
+            .as_array()
+            .filter(|items| items.len() == 1)
+            .and_then(|items| id(&items[0]["id"]))
+            .ok_or(Error::Payload)?;
+        let result = http::body_json(
+            self.client
+                .post(self.endpoint(&["posts"]))
+                .query(&[("silent", "true")])
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+                .json(&json!({
+                    "channel_id": channel,
+                    "root_id": root,
+                    "message": text,
+                    "file_ids": [file]
+                })),
+        )
+        .await?;
+        if id(&result["channel_id"]) != Some(channel) || result["root_id"].as_str() != Some(root) {
+            return Err(Error::WrongDestination);
+        }
+        Ok(Receipt {
+            message_id: id(&result["id"]).ok_or(Error::Payload)?.into(),
         })
     }
 }

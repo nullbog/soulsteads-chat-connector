@@ -1,3 +1,6 @@
+//! Manual Chromium/HTTP test harness for the framework-neutral WebChat provider.
+mod loopback;
+
 use soulsteads_chat::{
     AgentEvent, AttachmentChat, ToolDisplay, ToolUpdate, Turn, format::ToolStatus, web::WebChat,
 };
@@ -12,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
     let show_fixture_tools = std::env::var_os("WEB_CHAT_FIXTURE_TOOLS").is_some();
     let (chat, mut inbox) = WebChat::new("local-demo")?;
-    let router = chat.loopback_router(address)?;
+    let router = loopback::loopback_router(&chat, address)?;
 
     // This fixture does not run any tools, call an agent, or access the network.
     tokio::spawn(async move {

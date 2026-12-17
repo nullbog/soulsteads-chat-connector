@@ -33,7 +33,7 @@ and presentation depends on the provider.
 
 | Chat app | Inbound | Outbound |
 | --- | --- | --- |
-| Web chat | Images and files via the file picker or host API | Download in the original conversation; no inline execution |
+| Web chat | Images and files via the host API | Download in the original conversation; no inline execution |
 | Discord | First supported Gateway attachment | Native attachment on a reply in the original channel or thread |
 | Slack | Hosted file on a signed message event; needs `files:read` | Native file upload in the original thread; needs `files:write` |
 | Telegram | Bot API photos and documents | Native document reply, including images as documents to retain the original bytes |
@@ -45,7 +45,7 @@ The personal WhatsApp experiment is not part of this API. Provider tests use
 account-free HTTP and WebSocket fixtures. They verify delivery requests and
 routing, not how official clients render each attachment.
 
-The loopback browser demo keeps up to 16 MiB of retained file bytes per
+The web provider keeps up to 16 MiB of retained file bytes per
 conversation. Older rows can be evicted earlier to stay within that budget.
 For multi-user hosting, check the reader's authorization before serving
 `retained_attachment`, set download-only headers, and keep durable storage

@@ -1,13 +1,5 @@
 use super::*;
-use crate::{
-    Chat,
-    format::{ToolPreview, ToolStatus},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    time::timeout,
-};
+use crate::{Chat, format::ToolStatus};
 
 #[tokio::test]
 async fn isolates_conversations_and_limits_queued_input() {
@@ -61,112 +53,6 @@ async fn bounded_history_reports_omissions_and_stale_cursor() {
     assert!(reset.gap);
     assert_eq!(reset.cursor, page.cursor);
     assert_eq!(reset.messages[0].id, page.messages[0].id);
-}
-
-async fn request(addr: std::net::SocketAddr, raw: &str) -> String {
-    timeout(Duration::from_secs(5), async {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream.write_all(raw.as_bytes()).await.unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.unwrap();
-        String::from_utf8(bytes).unwrap()
-    })
-    .await
-    .unwrap()
-}
-
-#[tokio::test]
-async fn loopback_browser_signals_keep_tool_and_reply_content_safe() {
-    let (chat, mut inbox) = WebChat::new("browser-fixture").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    assert!(
-        chat.loopback_router("0.0.0.0:8789".parse().unwrap())
-            .is_err()
-    );
-    let app = chat.loopback_router(addr).unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-    let root = request(
-        addr,
-        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert!(root.starts_with("HTTP/1.1 200"), "{root}");
-    assert!(root.contains("content-security-policy: default-src 'none'"));
-    assert!(root.contains("cache-control: no-store"));
-    assert!(root.contains("src=\"/app.js\""));
-    let app_js = request(
-        addr,
-        &format!("GET /app.js HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert!(app_js.contains("text/javascript"));
-    let wrong_host = request(
-        addr,
-        "GET / HTTP/1.1\r\nHost: other.invalid\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(wrong_host.starts_with("HTTP/1.1 403"), "{wrong_host}");
-
-    let body = r#"{"text":"<script>not markup</script>"}"#;
-    let post = |origin: &str| {
-        format!(
-            "POST /api/messages HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-    };
-    let cross_origin = request(addr, &post("https://other.invalid")).await;
-    assert!(cross_origin.starts_with("HTTP/1.1 403"));
-    assert!(inbox.try_recv().is_err());
-    let accepted = request(addr, &post(&format!("http://{addr}"))).await;
-    assert!(accepted.starts_with("HTTP/1.1 202"), "{accepted}");
-    let event = inbox.recv().await.unwrap();
-    assert_eq!(event.sender_id(), "local-owner");
-    assert_eq!(event.text(), "<script>not markup</script>");
-    assert!(
-        chat.snapshot_after(0).unwrap().messages[0]
-            .formatted_html
-            .is_none()
-    );
-
-    assert_eq!(chat.indicate_typing(&event).await, Ok(TypingOutcome::Sent));
-    let typing = request(
-        addr,
-        &format!("GET /api/events?after=1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert!(typing.contains("\"typing\":true"), "{typing}");
-    chat.show_tool(
-        &event,
-        "exec_command",
-        ToolStatus::Completed,
-        ToolPreview {
-            command: Some("cargo test --locked"),
-            ..ToolPreview::default()
-        },
-    )
-    .await
-    .unwrap();
-    chat.respond(&event, "**Pong** with <span>literal markup</span>.")
-        .await
-        .unwrap();
-    let output = chat.snapshot_after(1).unwrap();
-    assert_eq!(output.messages.len(), 2);
-    assert!(!output.typing);
-    assert_eq!(
-        output.messages[0].in_reply_to.as_deref(),
-        Some(event.event_id())
-    );
-    assert!(output.messages[0].text.contains("cargo test --locked"));
-    assert!(!output.messages[0].text.contains("Output"));
-    let html = output.messages[1].formatted_html.as_deref().unwrap();
-    assert!(html.contains("<b>Pong</b>"), "{html}");
-    assert!(
-        html.contains("&lt;span&gt;") && !html.contains("<span>"),
-        "{html}"
-    );
-    server.abort();
 }
 
 #[tokio::test]
@@ -312,53 +198,41 @@ async fn attachment_round_trip_and_early_eviction_are_bound_to_the_web_instance(
 }
 
 #[tokio::test]
-async fn multipart_upload_and_download_keep_binary_bytes_off_the_transcript() {
-    let (chat, mut inbox) = WebChat::new("room").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = chat.loopback_router(addr).unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let boundary = "fixture-boundary";
-    let encoded = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\noptional caption\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report & notes.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nfixture bytes\r\n--{boundary}--\r\n"
-    );
-    let submitted = request(
-        addr,
-        &format!(
-            "POST /api/uploads HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n{encoded}",
-            encoded.len()
-        ),
-    )
-    .await;
-    assert!(submitted.starts_with("HTTP/1.1 202"), "{submitted}");
-    let event = inbox.recv().await.unwrap();
-    assert_eq!(event.text(), "optional caption");
-    assert_eq!(
-        chat.receive_attachment(&event)
-            .await
-            .unwrap()
-            .unwrap()
-            .bytes(),
-        b"fixture bytes"
-    );
-    let received = request(
-        addr,
-        &format!(
-            "GET /api/attachments/{} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
-            event.event_id()
-        ),
-    )
-    .await;
-    assert!(received.starts_with("HTTP/1.1 200"), "{received}");
-    assert!(received.contains("content-type: application/octet-stream"));
-    assert!(received.contains("filename*=UTF-8''report%20%26%20notes.bin"));
-    assert!(received.ends_with("\r\n\r\nfixture bytes"));
-    let snapshot = request(
-        addr,
-        &format!("GET /api/events HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert!(snapshot.contains("report & notes.bin"));
-    assert!(!snapshot.contains("fixture bytes"));
-    server.abort();
+async fn host_selected_threads_preserve_metadata_without_sharing_routes() {
+    let (main, mut main_inbox) = WebChat::new("room").unwrap();
+    let (thread, mut thread_inbox) = WebChat::for_thread("room", "thread").unwrap();
+    let (sibling, mut sibling_inbox) = WebChat::for_thread("room", "sibling").unwrap();
+    let (duplicate, _duplicate_inbox) = WebChat::for_thread("room", "thread").unwrap();
+
+    main.submit("fixture", "main message").unwrap();
+    thread.submit("fixture", "thread message").unwrap();
+    sibling.submit("fixture", "sibling message").unwrap();
+    let main_event = main_inbox.recv().await.unwrap();
+    let thread_event = thread_inbox.recv().await.unwrap();
+    let sibling_event = sibling_inbox.recv().await.unwrap();
+    assert_eq!(thread_event.conversation_id(), "room");
+    assert_eq!(main_event.thread_id(), None);
+    assert_eq!(thread_event.thread_id(), Some("thread"));
+    assert_eq!(sibling_event.thread_id(), Some("sibling"));
+    assert_eq!(main_event.event_id(), thread_event.event_id());
+    for other in [&main, &sibling, &duplicate] {
+        assert_eq!(
+            other
+                .respond(&thread_event, "not the selected thread")
+                .await,
+            Err(Error::WrongDestination)
+        );
+    }
+    thread
+        .respond(&thread_event, "thread response")
+        .await
+        .unwrap();
+    assert_eq!(thread.snapshot_after(0).unwrap().messages.len(), 2);
+    assert_eq!(main.snapshot_after(0).unwrap().messages.len(), 1);
+    assert_eq!(sibling.snapshot_after(0).unwrap().messages.len(), 1);
+    assert!(duplicate.snapshot_after(0).unwrap().messages.is_empty());
+    assert!(matches!(
+        WebChat::for_thread("room", ""),
+        Err(Error::Configuration)
+    ));
 }
