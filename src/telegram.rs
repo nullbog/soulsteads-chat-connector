@@ -340,6 +340,7 @@ mod tests {
                     "text":"private fixture message"}}
             ]}).to_string()),
             (200, "", json!({"ok":true,"result":{"message_id":14}}).to_string()),
+            (200, "", json!({"ok":true,"result":{"message_id":15}}).to_string()),
         ]);
         let mut bot = Telegram::new("10:fixture-token").unwrap();
         bot.origin = url.clone();
@@ -347,7 +348,7 @@ mod tests {
         let event = &batch.messages[0];
         let sealed = bot.seal_reply(event, &FIXTURE_KEY).unwrap();
         // No requests are made for invalid handles, even with a real fixture
-        // listening. The subsequent child send is the only outbound request.
+        // listening. Only the worker’s two deliberate fixture sends go out.
         assert!(!sealed.contains("fixture-token") && !sealed.contains(event.text()));
         let mut other = Telegram::new("20:other-token").unwrap();
         other.origin = url.clone();
@@ -392,23 +393,26 @@ mod tests {
         file.write_all(sealed.as_bytes()).unwrap();
         file.sync_all().unwrap();
         drop(file);
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "telegram::tests::deferred_fixture_worker",
-            ])
-            .env("CHAT_TEST_REPLY_FILE", &path)
-            .env("CHAT_TEST_REPLY_ORIGIN", &url)
-            .output();
+        for mode in ["plain", "formatted"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "telegram::tests::deferred_fixture_worker",
+                ])
+                .env("CHAT_TEST_REPLY_FILE", &path)
+                .env("CHAT_TEST_REPLY_ORIGIN", &url)
+                .env("CHAT_TEST_REPLY_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
         std::fs::remove_file(&path).unwrap();
-        let output = child.unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 
         assert!(calls.recv().unwrap().request.contains("getUpdates"));
         let sent = calls.recv().unwrap();
@@ -420,6 +424,21 @@ mod tests {
             sent.body,
             json!({
                 "chat_id":-1005, "message_thread_id":8, "text":"pong after restart",
+                "reply_parameters":{"message_id":11,"allow_sending_without_reply":false},
+                "link_preview_options":{"is_disabled":true}
+            })
+        );
+        let rich = calls.recv().unwrap();
+        assert!(
+            rich.request
+                .starts_with("POST /bot10:rotated-token/sendMessage ")
+        );
+        assert_eq!(
+            rich.body,
+            json!({
+                "chat_id":-1005, "message_thread_id":8,
+                "text":"<b>Ready</b> <code>BUILD_OK</code> &amp; &lt;b&gt;raw&lt;/b&gt;",
+                "parse_mode":"HTML",
                 "reply_parameters":{"message_id":11,"allow_sending_without_reply":false},
                 "link_preview_options":{"is_disabled":true}
             })
@@ -436,11 +455,25 @@ mod tests {
         let sealed = std::fs::read_to_string(path).unwrap();
         let mut fresh = Telegram::new("10:rotated-token").unwrap();
         fresh.origin = origin;
-        let receipt = fresh
-            .reply_to_sealed(&sealed, &FIXTURE_KEY, "pong after restart")
-            .await
-            .unwrap();
-        assert_eq!(receipt.message_id, "14");
+        match std::env::var("CHAT_TEST_REPLY_MODE").unwrap().as_str() {
+            "plain" => assert_eq!(
+                fresh
+                    .reply_to_sealed(&sealed, &FIXTURE_KEY, "pong after restart")
+                    .await
+                    .unwrap()
+                    .message_id,
+                "14"
+            ),
+            "formatted" => assert_eq!(
+                fresh
+                    .respond_to_sealed(&sealed, &FIXTURE_KEY, "**Ready** `BUILD_OK` & <b>raw</b>")
+                    .await
+                    .unwrap()
+                    .message_id,
+                "15"
+            ),
+            _ => panic!("unknown fixture mode"),
+        }
     }
 
     #[tokio::test]

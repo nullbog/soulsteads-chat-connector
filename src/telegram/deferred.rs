@@ -1,6 +1,6 @@
 //! Versioned, authenticated Telegram reply targets.
 use super::Telegram;
-use crate::{Destination, Error, Message, Receipt};
+use crate::{Destination, Error, Message, Provider, Receipt, check_text, format};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -67,6 +67,31 @@ impl Telegram {
         key: &[u8; 32],
         text: &str,
     ) -> Result<Receipt, Error> {
+        let (chat, message, topic) = self.open_reply_target(sealed, key)?;
+        self.send_reply(chat, message, topic, text, false).await
+    }
+
+    /// The formatted counterpart to [Telegram::reply_to_sealed]. Translate
+    /// raw agent Markdown to Telegram HTML and send it to the authenticated
+    /// original message and topic. No in-memory event object is required.
+    pub async fn respond_to_sealed(
+        &self,
+        sealed: &str,
+        key: &[u8; 32],
+        agent_text: &str,
+    ) -> Result<Receipt, Error> {
+        let (chat, message, topic) = self.open_reply_target(sealed, key)?;
+        let text = format::render(Provider::Telegram, agent_text);
+        check_text(text.plain(), 4096)?;
+        self.send_reply(chat, message, topic, text.body(), true)
+            .await
+    }
+
+    fn open_reply_target(
+        &self,
+        sealed: &str,
+        key: &[u8; 32],
+    ) -> Result<(i64, i64, Option<i64>), Error> {
         if sealed.len() > MAX_TARGET_BYTES {
             return Err(Error::Authentication);
         }
@@ -92,7 +117,6 @@ impl Telegram {
         if fields.next().is_some() || chat == 0 || message <= 0 || topic < 0 {
             return Err(Error::Payload);
         }
-        self.send_reply(chat, message, (topic != 0).then_some(topic), text, false)
-            .await
+        Ok((chat, message, (topic != 0).then_some(topic)))
     }
 }

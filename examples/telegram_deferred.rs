@@ -133,7 +133,7 @@ mod unix {
                 let sealed = private_text(&directory, JOB)?;
                 mark_attempt(&directory)?;
                 let receipt = bot
-                    .reply_to_sealed(&sealed, &key, "pong after restart")
+                    .respond_to_sealed(&sealed, &key, "**pong after restart**")
                     .await?;
                 println!(
                     "Telegram accepted the reply (message {}).",
