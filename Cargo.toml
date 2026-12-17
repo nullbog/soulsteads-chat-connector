@@ -1,0 +1,28 @@
+[package]
+name = "soulsteads-chat"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Scott Glover"]
+repository = "https://github.com/soulsteads/soulsteads-chat"
+description = "Typed incoming messages and thread-safe replies for chat platforms"
+readme = "README.md"
+
+[features]
+default = []
+telegram = ["dep:reqwest", "dep:serde_json"]
+slack = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
+
+[dependencies]
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+serde_json = { version = "1", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[[example]]
+name = "telegram"
+required-features = ["telegram"]
