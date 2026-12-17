@@ -165,8 +165,54 @@ impl Drop for Gateway {
     }
 }
 
+impl crate::Typing for Mattermost {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        let (channel, root) = match to.destination.as_ref() {
+            Destination::Mattermost {
+                origin,
+                bot,
+                channel,
+                root,
+            } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
+            _ => return Err(Error::WrongDestination),
+        };
+        let mut body = json!({"channel_id": channel});
+        if !root.is_empty() {
+            body["parent_id"] = json!(root);
+        }
+        http::checked(
+            self.client
+                .post(self.endpoint(&["users", &self.bot_id, "typing"]))
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+                .json(&body),
+        )
+        .await?;
+        Ok(crate::TypingOutcome::Sent)
+    }
+}
+
 impl Reply for Mattermost {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        check_text(text, REPLY_LIMIT)?;
+        let text = text.replace('@', "@\u{200b}");
+        self.send_reply(to, &text).await
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Mattermost {
+            return Err(Error::WrongDestination);
+        }
+        self.send_reply(to, text.body()).await
+    }
+}
+
+impl Mattermost {
+    async fn send_reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
         let (channel, root) = match to.destination.as_ref() {
             Destination::Mattermost {
                 origin,
@@ -177,10 +223,6 @@ impl Reply for Mattermost {
             _ => return Err(Error::WrongDestination),
         };
         check_text(text, REPLY_LIMIT)?;
-        // Mattermost interprets @ mentions even in plain HTTP post content.
-        // Separate the sigil from its text without adding a visible glyph.
-        let text = text.replace('@', "@\u{200b}");
-        check_text(&text, REPLY_LIMIT)?;
         let result = http::body_json(
             self.client
                 .post(self.endpoint(&["posts"]))

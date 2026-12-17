@@ -92,7 +92,7 @@ impl Telegram {
         if fields.next().is_some() || chat == 0 || message <= 0 || topic < 0 {
             return Err(Error::Payload);
         }
-        self.send_reply(chat, message, (topic != 0).then_some(topic), text)
+        self.send_reply(chat, message, (topic != 0).then_some(topic), text, false)
             .await
     }
 }

@@ -14,6 +14,28 @@ fn event(mid: &str, guild: bool) -> Value {
     event
 }
 
+#[tokio::test]
+async fn typing_uses_original_discord_channel_and_accepts_empty_204() {
+    use crate::{Typing, TypingOutcome};
+    let (url, calls) = server(vec![(204, "", "".into())]);
+    let mut bot = Discord::new("mock.bot.token", "100").unwrap();
+    bot.api = url.clone();
+    let mut other = Discord::new("mock.bot.token", "200").unwrap();
+    other.api = url;
+    let msg = message(&event("400", true), "100", Scope::DirectAndGuildMessages).unwrap();
+    assert_eq!(other.typing(&msg).await, Err(Error::WrongDestination));
+    assert_eq!(bot.typing(&msg).await, Ok(TypingOutcome::Sent));
+    let call = calls.recv().unwrap();
+    assert!(call.request.starts_with("POST /channels/300/typing "));
+    assert!(
+        call.headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("Authorization: Bot mock.bot.token"))
+    );
+    assert!(call.body.is_null());
+    assert!(calls.try_recv().is_err());
+}
+
 #[test]
 fn ignores_unroutable_and_nonhuman_events() {
     let sample = event("400", false);

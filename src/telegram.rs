@@ -133,30 +133,72 @@ impl Telegram {
     }
 }
 
+impl crate::Typing for Telegram {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        let (chat, topic) = match to.destination.as_ref() {
+            Destination::Telegram {
+                bot, chat, topic, ..
+            } if bot == &self.bot_id => (chat, topic),
+            _ => return Err(Error::WrongDestination),
+        };
+        let mut body = json!({"chat_id": chat, "action": "typing"});
+        if let Some(topic) = topic {
+            body["message_thread_id"] = json!(topic);
+        }
+        let result = http::json(self.client.post(self.url("sendChatAction")).json(&body)).await?;
+        if result["result"] != true {
+            return Err(Error::ProviderRejected);
+        }
+        Ok(crate::TypingOutcome::Sent)
+    }
+}
+
 impl Reply for Telegram {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        let (chat, message, topic) = match to.destination.as_ref() {
+        let (chat, message, topic) = self.reply_destination(to)?;
+        self.send_reply(chat, message, topic, text, false).await
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        let (chat, message, topic) = self.reply_destination(to)?;
+        if text.provider() != Provider::Telegram {
+            return Err(Error::WrongDestination);
+        }
+        check_text(text.plain(), 4096)?;
+        self.send_reply(chat, message, topic, text.body(), true)
+            .await
+    }
+}
+
+impl Telegram {
+    fn reply_destination(&self, to: &Message) -> Result<(i64, i64, Option<i64>), Error> {
+        match to.destination.as_ref() {
             Destination::Telegram {
                 bot,
                 chat,
                 message,
                 topic,
-            } if bot == &self.bot_id => (chat, message, topic),
-            _ => return Err(Error::WrongDestination),
-        };
-        self.send_reply(*chat, *message, *topic, text).await
+            } if bot == &self.bot_id => Ok((*chat, *message, *topic)),
+            _ => Err(Error::WrongDestination),
+        }
     }
-}
 
-impl Telegram {
     async fn send_reply(
         &self,
         chat: i64,
         message: i64,
         topic: Option<i64>,
         text: &str,
+        html: bool,
     ) -> Result<Receipt, Error> {
-        check_text(text, 4096)?;
+        // Telegram counts characters after entity parsing, so allow bounded
+        // markup expansion after the plain version has been checked.
+        check_text(text, if html { 32_768 } else { 4096 })?;
         let mut body = json!({
             "chat_id":chat, "text":text,
             "reply_parameters":{"message_id":message,"allow_sending_without_reply":false},
@@ -164,6 +206,9 @@ impl Telegram {
         });
         if let Some(topic) = topic {
             body["message_thread_id"] = json!(topic);
+        }
+        if html {
+            body["parse_mode"] = json!("HTML");
         }
         let value = http::json(self.client.post(self.url("sendMessage")).json(&body)).await?;
         let id = value["result"]["message_id"]
@@ -247,6 +292,38 @@ mod tests {
         );
         assert!(reply.body.get("parse_mode").is_none());
         assert_eq!(reply.body["text"], "plain <text>");
+    }
+
+    #[tokio::test]
+    async fn generic_response_uses_safe_html_and_keeps_the_forum_topic() {
+        use crate::Chat;
+        let (origin, calls) = server(vec![(
+            200,
+            "",
+            json!({"ok":true,"result":{"message_id":14}}).to_string(),
+        )]);
+        let mut telegram = Telegram::new("10:fixture").unwrap();
+        telegram.origin = origin;
+        let message = telegram
+            .message(
+                71,
+                &json!({"chat":{"id":-1005},"from":{"id":92,"is_bot":false},
+            "message_id":11,"is_topic_message":true,"message_thread_id":8,"text":"ping"}),
+            )
+            .unwrap()
+            .unwrap();
+        telegram
+            .respond(&message, "**Ready** `BUILD_OK` & <b>raw</b>")
+            .await
+            .unwrap();
+        let call = calls.recv().unwrap();
+        assert_eq!(call.body["chat_id"], -1005);
+        assert_eq!(call.body["message_thread_id"], 8);
+        assert_eq!(call.body["reply_parameters"]["message_id"], 11);
+        assert_eq!(call.body["parse_mode"], "HTML");
+        let text = call.body["text"].as_str().unwrap();
+        assert!(text.starts_with("<b>Ready</b> <code>BUILD_OK</code>"));
+        assert!(text.contains("&lt;b&gt;raw&lt;/b&gt;"));
     }
 
     const FIXTURE_KEY: [u8; 32] = [78; 32];
@@ -388,5 +465,55 @@ mod tests {
         assert_eq!(error, Error::Rejected(302));
         assert!(!format!("{error:?} {error}").contains("fixture"));
         assert_eq!(calls.iter().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn typing_targets_original_topic_and_does_not_retry_on_throttle() {
+        use crate::{Typing, TypingOutcome};
+        let (url, calls) = server(vec![
+            (200, "", json!({"ok":true,"result":true}).to_string()),
+            (429, "Retry-After: 7\r\n", "{}".into()),
+        ]);
+        let mut bot = Telegram::new("10:fixture").unwrap();
+        bot.origin = url.clone();
+        let mut other = Telegram::new("20:fixture").unwrap();
+        other.origin = url;
+        let event = bot
+            .message(
+                1,
+                &json!({"chat":{"id":-1005},"from":{"id":92,"is_bot":false},
+            "message_id":11,"is_topic_message":true,"message_thread_id":8,"text":"ping"}),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.typing(&event).await, Err(Error::WrongDestination));
+        assert_eq!(bot.typing(&event).await, Ok(TypingOutcome::Sent));
+        let plain = bot
+            .message(
+                2,
+                &json!({"chat":{"id":92},"from":{"id":92,"is_bot":false},
+            "message_id":12,"text":"ping"}),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bot.typing(&plain).await,
+            Err(Error::RateLimited {
+                retry_after_seconds: Some(7)
+            })
+        );
+        let first = calls.recv().unwrap();
+        assert!(
+            first
+                .request
+                .starts_with("POST /bot10:fixture/sendChatAction ")
+        );
+        assert_eq!(
+            first.body,
+            json!({"chat_id": -1005,"action":"typing","message_thread_id":8})
+        );
+        let second = calls.recv().unwrap();
+        assert_eq!(second.body, json!({"chat_id": 92,"action":"typing"}));
+        assert!(calls.try_recv().is_err());
     }
 }

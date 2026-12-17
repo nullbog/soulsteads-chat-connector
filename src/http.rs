@@ -20,7 +20,26 @@ pub(crate) fn client(timeout: Duration) -> Result<Client, Error> {
 /// Never attach the underlying request, URL, headers, or response body to an
 /// error: Telegram credentials are in the URL and Slack credentials in headers.
 pub(crate) async fn body_json(request: RequestBuilder) -> Result<Value, Error> {
-    let mut response = request.send().await.map_err(|_| Error::Transport)?;
+    let mut response = checked(request).await?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_BODY as u64)
+    {
+        return Err(Error::Payload);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        if chunk.len() > MAX_BODY - bytes.len() {
+            return Err(Error::Payload);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Payload)
+}
+
+/// Check HTTP success without requiring a body. Never retain response details.
+pub(crate) async fn checked(request: RequestBuilder) -> Result<reqwest::Response, Error> {
+    let response = request.send().await.map_err(|_| Error::Transport)?;
     let status = response.status();
     if status.as_u16() == 429 {
         return Err(Error::RateLimited {
@@ -36,20 +55,7 @@ pub(crate) async fn body_json(request: RequestBuilder) -> Result<Value, Error> {
     if !status.is_success() {
         return Err(Error::Rejected(status.as_u16()));
     }
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_BODY as u64)
-    {
-        return Err(Error::Payload);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
-        if chunk.len() > MAX_BODY - bytes.len() {
-            return Err(Error::Payload);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| Error::Payload)
+    Ok(response)
 }
 
 #[cfg(any(feature = "slack", feature = "telegram"))]

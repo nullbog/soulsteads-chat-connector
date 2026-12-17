@@ -284,3 +284,26 @@ async fn missing_thread_does_not_retry_or_fall_back() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn typing_uses_same_mattermost_subpath_channel_and_thread() {
+    use crate::{Typing, TypingOutcome, test_support::server};
+    let (url, calls) = server(vec![(200, "", "{}".into())]);
+    let bot = Mattermost::new(&format!("{url}/mattermost"), TOKEN, BOT).unwrap();
+    let other = Mattermost::new(&url, TOKEN, BOT).unwrap();
+    let msg = posted(&envelope(post(ROOT)), bot.api.as_str(), BOT).unwrap();
+    assert_eq!(other.typing(&msg).await, Err(Error::WrongDestination));
+    assert_eq!(bot.typing(&msg).await, Ok(TypingOutcome::Sent));
+    let call = calls.recv().unwrap();
+    assert!(
+        call.request
+            .starts_with(&format!("POST /mattermost/api/v4/users/{BOT}/typing "))
+    );
+    assert!(
+        call.headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&format!("Authorization: Bearer {TOKEN}")))
+    );
+    assert_eq!(call.body, json!({"channel_id":CHANNEL,"parent_id":ROOT}));
+    assert!(calls.try_recv().is_err());
+}

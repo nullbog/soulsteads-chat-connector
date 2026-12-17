@@ -3,6 +3,13 @@
 #![forbid(unsafe_code)]
 use std::future::Future;
 
+#[cfg(feature = "formatting")]
+mod chat;
+#[cfg(feature = "formatting")]
+pub use chat::{Chat, ChatOperation};
+#[cfg(feature = "formatting")]
+pub mod format;
+
 #[cfg(feature = "discord")]
 pub mod discord;
 #[cfg(any(
@@ -29,6 +36,7 @@ pub mod telegram;
         feature = "slack",
         feature = "telegram",
         feature = "matrix",
+        feature = "mattermost",
         feature = "whatsapp"
     )
 ))]
@@ -186,6 +194,25 @@ pub trait Reply {
         to: &Message,
         text: &str,
     ) -> impl Future<Output = Result<Receipt, Error>> + Send;
+
+    /// Deliver a value produced by the built-in formatter. Most applications
+    /// should call `Chat::respond` instead and pass the original agent text.
+    #[cfg(feature = "formatting")]
+    fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &format::FormattedText,
+    ) -> impl Future<Output = Result<Receipt, Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            if text.provider() != to.provider() {
+                return Err(Error::WrongDestination);
+            }
+            self.reply(to, text.plain()).await
+        }
+    }
 }
 
 #[cfg(any(
@@ -201,4 +228,22 @@ fn check_text(text: &str, limit: usize) -> Result<(), Error> {
         return Err(Error::TextLimit);
     }
     Ok(())
+}
+
+/// Whether the provider accepted an ephemeral typing signal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypingOutcome {
+    /// The server accepted the signal; it may not appear in every client.
+    Sent,
+    /// No native typing signal is available for this connector or destination.
+    /// No placeholder message, read receipt, or other substitute was sent.
+    Unsupported,
+}
+
+/// Signal typing for the original conversation after admitting an event.
+/// One call attempts at most one signal. There are no automatic renewals,
+/// retries or fallback messages. Treat this as optional; do not block replies
+/// on an unsupported or failed typing signal.
+pub trait Typing {
+    fn typing(&self, to: &Message) -> impl Future<Output = Result<TypingOutcome, Error>> + Send;
 }

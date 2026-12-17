@@ -227,8 +227,63 @@ impl Matrix {
     }
 }
 
+impl crate::Typing for Matrix {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        let (room, thread) = match to.destination.as_ref() {
+            Destination::Matrix {
+                connector,
+                room,
+                thread,
+                ..
+            } if Arc::ptr_eq(connector, &self.connector) => (room, thread),
+            _ => return Err(Error::WrongDestination),
+        };
+        if thread.is_some() {
+            // Matrix has no thread-local typing API. Do not broaden the signal.
+            return Ok(crate::TypingOutcome::Unsupported);
+        }
+        if self.encrypted(room).await? {
+            return Err(Error::ProviderRejected);
+        }
+        http::checked(
+            self.client
+                .put(endpoint(
+                    &self.base,
+                    &["rooms", room, "typing", &self.user_id],
+                )?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+                .json(&json!({"typing": true, "timeout": 5000})),
+        )
+        .await?;
+        Ok(crate::TypingOutcome::Sent)
+    }
+}
+
 impl Reply for Matrix {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        self.send_reply(to, text, None).await
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Matrix {
+            return Err(Error::WrongDestination);
+        }
+        self.send_reply(to, text.plain(), Some(text.body())).await
+    }
+}
+
+impl Matrix {
+    async fn send_reply(
+        &self,
+        to: &Message,
+        text: &str,
+        html: Option<&str>,
+    ) -> Result<Receipt, Error> {
         let (room, event, thread) = match to.destination.as_ref() {
             Destination::Matrix {
                 connector,
@@ -251,6 +306,17 @@ impl Reply for Matrix {
             relation["event_id"] = json!(root);
             relation["is_falling_back"] = json!(false);
         }
+        let mut body = json!({
+            "msgtype":"m.text",
+            "body":text,
+            "m.relates_to":relation,
+            "m.mentions":{"user_ids":[],"room":false}
+        });
+        if let Some(html) = html {
+            check_text(html, 32_768)?;
+            body["format"] = json!("org.matrix.custom.html");
+            body["formatted_body"] = json!(html);
+        }
         let transaction = uuid::Uuid::new_v4().to_string();
         let response = http::body_json(
             self.client
@@ -259,12 +325,7 @@ impl Reply for Matrix {
                     &["rooms", room, "send", "m.room.message", &transaction],
                 )?)
                 .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
-                .json(&json!({
-                    "msgtype":"m.text",
-                    "body":text,
-                    "m.relates_to":relation,
-                    "m.mentions":{"user_ids":[],"room":false}
-                })),
+                .json(&body),
         )
         .await?;
         let message_id = id(&response["event_id"], '$').ok_or(Error::Payload)?.into();

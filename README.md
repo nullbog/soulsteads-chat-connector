@@ -1,5 +1,9 @@
 # Soulsteads Chat
 
+[![Rust CI](https://github.com/soulsteads/soulsteads-chat/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-chat/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](Cargo.toml)
+
 Connect your agent or app to chat platforms with one Rust interface. Receive
 a text message, decide whether to answer it, and reply in the original
 conversation. No agent runtime or other Soulsteads service is required.
@@ -28,6 +32,9 @@ replies `pong` only to the allowed user. The setup links above give the
 equivalent steps for each platform.
 
 ## Use it in your app
+
+Use [one shared API](docs/CONNECT-AN-APP.md) for agent replies, tool activity,
+and typing. The connector translates Markdown for the app that will display it.
 
 Each provider yields a shared `Message` and implements `Reply`. The original
 destination is attached to the message, so a reply cannot be redirected using
