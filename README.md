@@ -66,6 +66,8 @@ or reply destinations. To reply from a later process, see the
 
 The test suite uses local HTTP and WebSocket fixtures to check authentication,
 message intake, and exact reply routing across all six connectors. This is
-not a live-account or official-client rendering test.
+not a live-account or official-client rendering test. The [offline agent
+harness](docs/TEST-HARNESS.md) lets you drive a real ACP host with repeatable
+streaming, tool, approval, and failure scenarios.
 
 Licensed under [Apache-2.0](LICENSE).
