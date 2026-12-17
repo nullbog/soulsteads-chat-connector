@@ -34,9 +34,18 @@ destination is attached to the message, so a reply cannot be redirected using
 a room name or URL typed in chat. Your app owns sender and room admission,
 deduplication, queueing, and what the agent does with a message.
 
-Enable only the providers you use. The crate has no default providers and is
-not yet published to crates.io. See [running a connector](docs/OPERATING.md)
-for the handler pattern, safety limits, and verification steps.
+The crate isn't on crates.io yet. Add it from Git and enable only the
+providers you use. For example, add this to your app's `Cargo.toml`:
+
+```toml
+[dependencies]
+soulsteads-chat = { git = "https://github.com/soulsteads/soulsteads-chat", default-features = false, features = ["telegram"] }
+```
+
+Your Git client needs access to the repository. Pin a reviewed commit with
+`rev` for builds that shouldn't follow branch updates. Start from a provider
+example above or see [running a connector](docs/OPERATING.md) for the shared
+handler pattern.
 
 The test suite uses local HTTP and WebSocket fixtures to check authentication,
 message intake, and exact reply routing across all six connectors. This is

@@ -42,3 +42,5 @@ jobs:
       - run: cargo test --locked --no-default-features --features matrix
       - run: cargo test --locked --no-default-features --features whatsapp
       - run: cargo package --locked --all-features
+      - name: Verify the packaged crate in a separate Rust app
+        run: bash scripts/check-consumer.sh target/package/soulsteads-chat-*.crate
