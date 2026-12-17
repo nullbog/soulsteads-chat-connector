@@ -45,3 +45,7 @@ event translation, permissions, user approval, work scheduling, and durable
 turn state. The [connector test migration notes](testing/connector-migration.md)
 record which checks are moving and which integration coverage stays with
 Agent Messaging.
+
+With the optional [web transport](WEB.md), feed raw `TextDelta` chunks to
+update a single browser reply. Other connectors buffer the chunks and wait
+for `Final`; an empty final body uses the buffered output.

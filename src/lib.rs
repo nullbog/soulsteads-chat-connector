@@ -45,6 +45,8 @@ pub mod telegram;
     )
 ))]
 mod test_support;
+#[cfg(feature = "web")]
+pub mod web;
 #[cfg(feature = "whatsapp")]
 pub mod whatsapp;
 
@@ -57,6 +59,7 @@ pub enum Provider {
     Mattermost,
     Matrix,
     WhatsApp,
+    Web,
 }
 
 /// A human-authored text event, with its original reply destination attached.
@@ -76,7 +79,8 @@ pub struct Message {
         feature = "telegram",
         feature = "mattermost",
         feature = "matrix",
-        feature = "whatsapp"
+        feature = "whatsapp",
+        feature = "web"
     ))]
     destination: Box<Destination>,
 }
@@ -87,10 +91,13 @@ pub struct Message {
     feature = "telegram",
     feature = "mattermost",
     feature = "matrix",
-    feature = "whatsapp"
+    feature = "whatsapp",
+    feature = "web"
 ))]
 #[derive(Clone, Debug)]
 enum Destination {
+    #[cfg(feature = "web")]
+    Web { session: std::sync::Arc<()> },
     #[cfg(feature = "mattermost")]
     Mattermost {
         origin: String,
@@ -246,7 +253,8 @@ pub trait Reply {
     feature = "telegram",
     feature = "mattermost",
     feature = "matrix",
-    feature = "whatsapp"
+    feature = "whatsapp",
+    feature = "web"
 ))]
 fn check_text(text: &str, limit: usize) -> Result<(), Error> {
     if text.trim().is_empty() || text.encode_utf16().count() > limit {

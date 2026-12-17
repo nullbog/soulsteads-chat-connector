@@ -77,7 +77,7 @@ fn syntax_for(provider: Provider) -> Syntax {
         Provider::Slack => Syntax::SlackMrkdwn,
         Provider::Discord => Syntax::DiscordMarkdown,
         Provider::Mattermost => Syntax::MattermostMarkdown,
-        Provider::Matrix => Syntax::MatrixHtml,
+        Provider::Matrix | Provider::Web => Syntax::MatrixHtml,
         Provider::WhatsApp => Syntax::WhatsAppText,
         _ => Syntax::Plain,
     }

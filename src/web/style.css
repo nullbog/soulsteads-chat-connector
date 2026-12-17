@@ -1,0 +1,16 @@
+:root {
+  color-scheme: light dark;
+  font: 1rem/1.55 system-ui, sans-serif;
+}
+body { margin: 0; }
+main { width: min(100% - 2rem, 48rem); margin: 1.5rem auto; }
+header { padding-bottom: .6rem; border-bottom: 1px solid GrayText; }
+h1, header p { margin: 0; }
+#gap, #typing, #status { color: GrayText; }
+#transcript article { border: 1px solid GrayText; border-radius: .5rem; margin: .6rem 0; padding: .65rem .8rem; }
+#transcript article[data-role="user"] { background: Canvas; }
+.message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-body pre { margin: .35rem 0; overflow-x: auto; white-space: pre; }
+label { display: block; font-weight: 600; }
+textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; margin-bottom: .5rem; }
+button { padding: .45rem .9rem; font: inherit; }
