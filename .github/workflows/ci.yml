@@ -29,7 +29,8 @@ jobs:
       - name: Report Rust cache result
         env:
           CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
-        run: printf 'Rust cache exact hit: %s\n' "${CACHE_HIT:-false}" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          printf 'Rust cache exact hit: %s\n' "${CACHE_HIT:-false}" | tee -a "$GITHUB_STEP_SUMMARY"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo test --locked --all-features --all-targets
