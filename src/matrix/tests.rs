@@ -1,0 +1,243 @@
+use super::*;
+use crate::test_support::{Call, server};
+use std::sync::mpsc::Receiver;
+
+const ROOM: &str = "!room:localhost";
+const ENCRYPTED: &str = "!encrypted:localhost";
+const OUTSIDE: &str = "!outside:localhost";
+
+fn ok(value: Value) -> (u16, &'static str, String) {
+    (200, "", value.to_string())
+}
+
+fn event(event_id: &str, text: &str) -> Value {
+    json!({
+        "type":"m.room.message","event_id":event_id,"sender":"@human:remote",
+        "content":{"msgtype":"m.text","body":text}
+    })
+}
+
+fn next(calls: &Receiver<Call>) -> Call {
+    let call = calls.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(
+        call.headers
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("authorization: Bearer mock-secret"))
+    );
+    assert!(!call.request.contains("mock-secret"));
+    call
+}
+
+#[tokio::test]
+async fn exact_sync_checkpoint_and_two_reply_routes() {
+    let mut threaded = event("$target", "> <@quote:remote> quoted words\n\nanswer this");
+    threaded["content"]["m.relates_to"] =
+        json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$prior"}});
+    let mut edited = event("$edit", "edit, not a fresh prompt");
+    edited["content"]["m.relates_to"] = json!({"rel_type":"m.replace","event_id":"$target"});
+    let mut self_message = event("$self", "loop");
+    self_message["sender"] = json!("@bot:localhost");
+    let mut bad_thread = event("$bad", "no root");
+    bad_thread["content"]["m.relates_to"] = json!({"rel_type":"m.thread", "event_id": "!room"});
+    let (base, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(
+            json!({"next_batch":"s + /#?","rooms":{"join":{(ROOM):{"timeline":{"events":[event("$previous","old")]}}}}}),
+        ),
+        ok(json!({"next_batch":"s2","rooms":{
+            "invite":{(ENCRYPTED):{"timeline":{"events":[event("$invite","ignore")]}}},
+            "join":{
+                (ROOM):{"timeline":{"limited":true,"events":[edited, self_message, bad_thread, threaded, event("$plain","hello")]}},
+                (OUTSIDE):{"timeline":{"events":[event("$other","wrong room")]}}
+            }
+        }})),
+        ok(json!([{"type":"m.room.name","state_key":"","content":{"name":"test"}}])),
+        ok(json!([])),
+        ok(json!({"event_id":"$thread-reply"})),
+        ok(json!([])),
+        ok(json!({"event_id":"$plain-reply"})),
+    ]);
+    let matrix = Matrix::connect(
+        &format!("{base}/reverse-proxy/"),
+        "mock-secret",
+        [ROOM.into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(matrix.user_id(), "@bot:localhost");
+    let start = matrix.sync(None).await.unwrap();
+    assert!(start.messages.is_empty());
+    assert!(start.limited_rooms.is_empty());
+    assert_eq!(start.next_batch, "s + /#?");
+    let batch = matrix.sync(Some(&start.next_batch)).await.unwrap();
+    assert_eq!(batch.next_batch, "s2");
+    assert_eq!(batch.limited_rooms, [ROOM]);
+    assert_eq!(batch.messages.len(), 2);
+    let thread = &batch.messages[0];
+    assert_eq!(thread.provider(), Provider::Matrix);
+    assert_eq!(thread.conversation_id(), ROOM);
+    assert_eq!(thread.thread_id(), Some("$root"));
+    assert_eq!(thread.sender_id(), "@human:remote");
+    assert_eq!(thread.event_id(), "$target");
+    assert_eq!(thread.text(), "answer this");
+    assert_eq!(
+        matrix
+            .reply(thread, "@room unpinged")
+            .await
+            .unwrap()
+            .message_id,
+        "$thread-reply"
+    );
+    assert_eq!(
+        matrix
+            .reply(&batch.messages[1], "pong")
+            .await
+            .unwrap()
+            .message_id,
+        "$plain-reply"
+    );
+    assert_eq!(
+        next(&calls).request.trim_end(),
+        "GET /reverse-proxy/_matrix/client/v3/account/whoami HTTP/1.1"
+    );
+    for (initial, expected_limit) in [(true, 0), (false, MAX_TIMELINE)] {
+        let sync = next(&calls);
+        assert!(
+            sync.request
+                .starts_with("GET /reverse-proxy/_matrix/client/v3/sync?")
+        );
+        let target = sync.request.split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://127.0.0.1{target}")).unwrap();
+        let qs: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        if initial {
+            assert!(!qs.contains_key("since"));
+        } else {
+            assert_eq!(qs["since"], "s + /#?");
+        }
+        let filter: Value = serde_json::from_str(&qs["filter"]).unwrap();
+        assert_eq!(filter["room"]["rooms"], json!([ROOM]));
+        assert_eq!(filter["room"]["timeline"]["limit"], expected_limit);
+    }
+    let mut transactions = vec![];
+    assert!(next(&calls).request.trim_end().ends_with("/state HTTP/1.1"));
+    for expected in [
+        json!({"m.in_reply_to":{"event_id":"$target"},"rel_type":"m.thread","event_id":"$root","is_falling_back":false}),
+        json!({"m.in_reply_to":{"event_id":"$plain"}}),
+    ] {
+        assert!(next(&calls).request.trim_end().ends_with("/state HTTP/1.1"));
+        let reply = next(&calls);
+        assert!(reply.request.starts_with(
+            "PUT /reverse-proxy/_matrix/client/v3/rooms/!room:localhost/send/m.room.message/"
+        ));
+        let txn = reply
+            .request
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap();
+        transactions.push(uuid::Uuid::parse_str(txn).unwrap());
+        assert_eq!(reply.body["m.relates_to"], expected);
+        assert_eq!(
+            reply.body["m.mentions"],
+            json!({"user_ids":[],"room":false})
+        );
+    }
+    assert_ne!(transactions[0], transactions[1]);
+}
+
+#[tokio::test]
+async fn refuses_cross_instance_and_encrypted_replies_without_sending() {
+    let crypto = json!([{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]);
+    let (base, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(json!({"next_batch":"s2","rooms":{"join":{
+            (ROOM):{"timeline":{"events":[event("$one","regular")]}},
+            (ENCRYPTED):{"timeline":{"events":[event("$two","never expose")]}}
+        }}})),
+        ok(crypto.clone()), // encrypted sorts before room
+        ok(json!([])),
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(crypto),
+    ]);
+    let matrix = Matrix::connect(&base, "mock-secret", [ROOM.into(), ENCRYPTED.into()])
+        .await
+        .unwrap();
+    let batch = matrix.sync(Some("s1")).await.unwrap();
+    assert_eq!(batch.messages.len(), 1);
+    assert_eq!(batch.messages[0].event_id(), "$one");
+    let other = Matrix::connect(&base, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        other.reply(&batch.messages[0], "no").await,
+        Err(Error::WrongDestination)
+    );
+    assert_eq!(
+        matrix.reply(&batch.messages[0], "no").await,
+        Err(Error::ProviderRejected)
+    );
+    for method in ["whoami", "sync?", "state", "state", "whoami", "state"] {
+        let call = next(&calls);
+        assert!(call.request.starts_with("GET "));
+        assert!(call.request.contains(method));
+    }
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn https_and_cursor_settings_fail_closed_and_no_redirect() {
+    assert!(matches!(
+        Matrix::connect("http://example.org", "mock-secret", [ROOM.into()]).await,
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        Matrix::connect("https://user@example.org", "mock-secret", [ROOM.into()]).await,
+        Err(Error::Configuration)
+    ));
+    let (base, calls) = server(vec![(
+        302,
+        "Location: http://127.0.0.1:9/\r\n",
+        "{}".into(),
+    )]);
+    assert!(matches!(
+        Matrix::connect(&base, "mock-secret", [ROOM.into()]).await,
+        Err(Error::Rejected(302))
+    ));
+    assert!(next(&calls).request.contains("whoami"));
+    assert!(calls.try_recv().is_err());
+    let (base, calls) = server(vec![ok(json!({"user_id":"@bot:localhost"}))]);
+    let matrix = Matrix::connect(&base, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        matrix.sync(Some("x\r\n")).await.unwrap_err(),
+        Error::Configuration
+    );
+    assert!(next(&calls).request.contains("whoami"));
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
+fn legacy_fallback_does_not_strip_real_block_quote() {
+    assert_eq!(
+        without_reply_fallback(
+            "> text
+
+my response"
+        ),
+        "> text
+
+my response"
+    );
+    assert_eq!(
+        without_reply_fallback(
+            "> <@alice:example.org> old
+
+new"
+        ),
+        "new"
+    );
+    assert!(valid_id("$legacy/base64:+", '$'));
+}

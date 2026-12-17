@@ -10,11 +10,15 @@ readme = "README.md"
 
 [features]
 default = []
+mattermost = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+matrix = ["dep:reqwest", "dep:serde_json", "dep:uuid"]
+whatsapp = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 discord = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 telegram = ["dep:reqwest", "dep:serde_json"]
 slack = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 
 [dependencies]
+uuid = { version = "1", features = ["v4"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"], optional = true }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
@@ -26,7 +30,7 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [[example]]
 name = "telegram"
@@ -40,3 +44,15 @@ required-features = ["slack"]
 [[example]]
 name = "discord"
 required-features = ["discord"]
+
+[[example]]
+name = "matrix"
+required-features = ["matrix"]
+
+[[example]]
+name = "whatsapp"
+required-features = ["whatsapp"]
+
+[[example]]
+name = "mattermost"
+required-features = ["mattermost"]

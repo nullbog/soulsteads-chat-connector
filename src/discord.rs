@@ -150,7 +150,7 @@ impl Drop for Gateway {
 
 impl Reply for Discord {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        let (channel, message) = match &to.destination {
+        let (channel, message) = match to.destination.as_ref() {
             Destination::Discord {
                 bot,
                 channel,
@@ -218,11 +218,11 @@ fn message(d: &Value, bot_id: &str, scope: Scope) -> Option<Message> {
         // distinguish them reliably without a separate channel cache.
         thread_id: None,
         text: text.into(),
-        destination: Destination::Discord {
+        destination: Box::new(Destination::Discord {
             bot: bot_id.into(),
             channel: channel.into(),
             message: event.into(),
-        },
+        }),
     })
 }
 

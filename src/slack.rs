@@ -143,12 +143,12 @@ impl Slack {
             conversation_id: channel.into(),
             thread_id: Some(root.into()),
             text: text.into(),
-            destination: Destination::Slack {
+            destination: Box::new(Destination::Slack {
                 team: self.workspace.clone(),
                 app: self.app.clone(),
                 channel: channel.into(),
                 root: root.into(),
-            },
+            }),
         }))
     }
 }
@@ -196,7 +196,7 @@ fn decode_signature(signature: &str) -> Option<[u8; 32]> {
 
 impl Reply for Slack {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        let (channel, root) = match &to.destination {
+        let (channel, root) = match to.destination.as_ref() {
             Destination::Slack {
                 team,
                 app,

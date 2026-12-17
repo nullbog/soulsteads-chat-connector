@@ -5,17 +5,36 @@ use std::future::Future;
 
 #[cfg(feature = "discord")]
 pub mod discord;
-#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
+#[cfg(any(
+    feature = "discord",
+    feature = "slack",
+    feature = "telegram",
+    feature = "mattermost",
+    feature = "matrix",
+    feature = "whatsapp"
+))]
 mod http;
+#[cfg(feature = "matrix")]
+pub mod matrix;
+#[cfg(feature = "mattermost")]
+pub mod mattermost;
 #[cfg(feature = "slack")]
 pub mod slack;
 #[cfg(feature = "telegram")]
 pub mod telegram;
 #[cfg(all(
     test,
-    any(feature = "discord", feature = "slack", feature = "telegram")
+    any(
+        feature = "discord",
+        feature = "slack",
+        feature = "telegram",
+        feature = "matrix",
+        feature = "whatsapp"
+    )
 ))]
 mod test_support;
+#[cfg(feature = "whatsapp")]
+pub mod whatsapp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -23,6 +42,9 @@ pub enum Provider {
     Telegram,
     Slack,
     Discord,
+    Mattermost,
+    Matrix,
+    WhatsApp,
 }
 
 /// A human-authored text event, with its original reply destination attached.
@@ -36,13 +58,48 @@ pub struct Message {
     conversation_id: String,
     thread_id: Option<String>,
     text: String,
-    #[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
-    destination: Destination,
+    #[cfg(any(
+        feature = "discord",
+        feature = "slack",
+        feature = "telegram",
+        feature = "mattermost",
+        feature = "matrix",
+        feature = "whatsapp"
+    ))]
+    destination: Box<Destination>,
 }
 
-#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
+#[cfg(any(
+    feature = "discord",
+    feature = "slack",
+    feature = "telegram",
+    feature = "mattermost",
+    feature = "matrix",
+    feature = "whatsapp"
+))]
 #[derive(Clone, Debug)]
 enum Destination {
+    #[cfg(feature = "mattermost")]
+    Mattermost {
+        origin: String,
+        bot: String,
+        channel: String,
+        root: String,
+    },
+    #[cfg(feature = "matrix")]
+    Matrix {
+        connector: std::sync::Arc<()>,
+        room: String,
+        event: String,
+        thread: Option<String>,
+    },
+    #[cfg(feature = "whatsapp")]
+    WhatsApp {
+        account: String,
+        phone: String,
+        contact: String,
+        message: String,
+    },
     #[cfg(feature = "discord")]
     Discord {
         bot: String,
@@ -109,11 +166,11 @@ pub enum Error {
     Transport,
     #[error("provider rejected the request (HTTP {0})")]
     Rejected(u16),
-    #[error("Discord Gateway connection ended (close code: {0:?})")]
+    #[error("Chat gateway connection ended (close code: {0:?})")]
     GatewayClosed(Option<u16>),
-    #[error("Discord Gateway heartbeat or startup timed out")]
+    #[error("Chat gateway heartbeat or startup timed out")]
     GatewayTimeout,
-    #[error("Discord Gateway message queue is full; reconnect explicitly")]
+    #[error("Chat gateway message queue is full; reconnect explicitly")]
     GatewayBackpressure,
     #[error("provider returned an unsuccessful result")]
     ProviderRejected,
@@ -131,7 +188,14 @@ pub trait Reply {
     ) -> impl Future<Output = Result<Receipt, Error>> + Send;
 }
 
-#[cfg(any(feature = "discord", feature = "slack", feature = "telegram"))]
+#[cfg(any(
+    feature = "discord",
+    feature = "slack",
+    feature = "telegram",
+    feature = "mattermost",
+    feature = "matrix",
+    feature = "whatsapp"
+))]
 fn check_text(text: &str, limit: usize) -> Result<(), Error> {
     if text.trim().is_empty() || text.encode_utf16().count() > limit {
         return Err(Error::TextLimit);

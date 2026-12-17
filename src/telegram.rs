@@ -120,19 +120,19 @@ impl Telegram {
             conversation_id: chat.to_string(),
             thread_id: topic.map(|id| id.to_string()),
             text: text.into(),
-            destination: Destination::Telegram {
+            destination: Box::new(Destination::Telegram {
                 bot: self.bot_id.clone(),
                 chat,
                 message: msg,
                 topic,
-            },
+            }),
         }))
     }
 }
 
 impl Reply for Telegram {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        let (chat, message, topic) = match &to.destination {
+        let (chat, message, topic) = match to.destination.as_ref() {
             Destination::Telegram {
                 bot,
                 chat,

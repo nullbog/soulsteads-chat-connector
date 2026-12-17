@@ -60,7 +60,11 @@ pub(crate) fn server(responses: Vec<(u16, &'static str, String)>) -> (String, Re
             tx.send(Call {
                 request,
                 headers,
-                body: serde_json::from_slice(&bytes).unwrap(),
+                body: if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                },
             })
             .unwrap();
             write!(client, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();

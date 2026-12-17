@@ -1,0 +1,338 @@
+//! Text in explicitly selected, already-joined unencrypted Matrix rooms.
+use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+use reqwest::{Url, header::HeaderValue};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+const TIMEOUT: Duration = Duration::from_secs(35);
+const POLL_MS: &str = "20000";
+const MAX_ROOMS: usize = 64;
+const MAX_TIMELINE: usize = 25;
+const MAX_TEXT: usize = 16_384;
+
+/// One successful incremental sync. The caller should checkpoint
+/// `next_batch` only after durably handling the messages and any gaps.
+#[derive(Debug)]
+pub struct Batch {
+    pub next_batch: String,
+    pub messages: Vec<Message>,
+    /// Rooms for which Matrix truncated the timeline. No history is backfilled.
+    pub limited_rooms: Vec<String>,
+}
+
+pub struct Matrix {
+    user_id: String,
+    rooms: BTreeSet<String>,
+    base: Url,
+    client: reqwest::Client,
+    authorization: HeaderValue,
+    connector: Arc<()>,
+}
+
+impl Matrix {
+    /// Connect to an operator-selected HTTPS homeserver and resolve the
+    /// token's actual user via whoami. No login, join, or discovery is done.
+    pub async fn connect(
+        homeserver: &str,
+        token: &str,
+        rooms: impl IntoIterator<Item = String>,
+    ) -> Result<Self, Error> {
+        let base = Url::parse(homeserver).map_err(|_| Error::Configuration)?;
+        if (base.scheme() != "https"
+            && !(cfg!(test) && base.scheme() == "http" && base.host_str() == Some("127.0.0.1")))
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || token.is_empty()
+            || token.len() > 4096
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::Configuration);
+        }
+        let mut allowed = BTreeSet::new();
+        for room in rooms {
+            if !valid_id(&room, '!') {
+                return Err(Error::Configuration);
+            }
+            allowed.insert(room);
+            if allowed.len() > MAX_ROOMS {
+                return Err(Error::Configuration);
+            }
+        }
+        if allowed.is_empty() {
+            return Err(Error::Configuration);
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let client = http::client(TIMEOUT)?;
+        let response = http::body_json(
+            client
+                .get(endpoint(&base, &["account", "whoami"])?)
+                .header(reqwest::header::AUTHORIZATION, authorization.clone()),
+        )
+        .await?;
+        let user_id = id(&response["user_id"], '@').ok_or(Error::Payload)?.into();
+        Ok(Self {
+            user_id,
+            rooms: allowed,
+            base,
+            client,
+            authorization,
+            connector: Arc::new(()),
+        })
+    }
+
+    /// The authenticated account's user ID, used to filter our own events.
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// Start with `None` to get a checkpoint without delivering old history.
+    /// Subsequent calls pass the saved `next_batch` as `since`.
+    pub async fn sync(&self, since: Option<&str>) -> Result<Batch, Error> {
+        if since.is_some_and(|cursor| !valid_cursor(cursor)) {
+            return Err(Error::Configuration);
+        }
+        let mut url = endpoint(&self.base, &["sync"])?;
+        let initial = since.is_none();
+        let filter = json!({
+            "presence": {"types": []},
+            "account_data": {"types": []},
+            "room": {
+                "rooms": self.rooms,
+                "include_leave": false,
+                "state": {"types": []},
+                "account_data": {"types": []},
+                "ephemeral": {"types": []},
+                "timeline": {
+                    "types": ["m.room.message"],
+                    "limit": if initial { 0 } else { MAX_TIMELINE }
+                }
+            }
+        })
+        .to_string();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("set_presence", "offline");
+            query.append_pair("timeout", if initial { "0" } else { POLL_MS });
+            query.append_pair("filter", &filter);
+            if let Some(since) = since {
+                query.append_pair("since", since);
+            }
+        }
+        let response = http::body_json(
+            self.client
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone()),
+        )
+        .await?;
+        let next_batch = response["next_batch"]
+            .as_str()
+            .filter(|s| valid_cursor(s))
+            .ok_or(Error::Payload)?;
+        let mut batch = Batch {
+            next_batch: next_batch.into(),
+            messages: vec![],
+            limited_rooms: vec![],
+        };
+        if initial {
+            return Ok(batch);
+        }
+        match &response["rooms"]["join"] {
+            Value::Null => {}
+            Value::Object(joined) => {
+                for (room, data) in joined.iter().filter(|(room, _)| self.rooms.contains(*room)) {
+                    let timeline = &data["timeline"];
+                    if timeline["limited"] == true {
+                        batch.limited_rooms.push(room.clone());
+                    }
+                    let events = match &timeline["events"] {
+                        Value::Array(events) => events,
+                        Value::Null => continue,
+                        _ => return Err(Error::Payload),
+                    };
+                    let mut valid: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| self.message(room, event))
+                        .collect();
+                    if !valid.is_empty() && !self.encrypted(room).await? {
+                        batch.messages.append(&mut valid);
+                    }
+                }
+            }
+            _ => return Err(Error::Payload),
+        }
+        Ok(batch)
+    }
+
+    fn message(&self, room: &str, event: &Value) -> Option<Message> {
+        if event["type"] != "m.room.message"
+            || event["content"]["msgtype"] != "m.text"
+            || !event["unsigned"]["redacted_because"].is_null()
+        {
+            return None;
+        }
+        let sender = id(&event["sender"], '@')?;
+        let event_id = id(&event["event_id"], '$')?;
+        let body = event["content"]["body"].as_str()?;
+        let relation = &event["content"]["m.relates_to"];
+        let thread = match relation["rel_type"].as_str() {
+            Some("m.thread") => Some(id(&relation["event_id"], '$')?.to_owned()),
+            None if relation["rel_type"].is_null() => None,
+            _ => return None, // edits and unrelated relation types are not new text
+        };
+        let body = if id(&relation["m.in_reply_to"]["event_id"], '$').is_some() {
+            without_reply_fallback(body)
+        } else {
+            body
+        };
+        if sender == self.user_id || body.trim().is_empty() || body.len() > MAX_TEXT {
+            return None;
+        }
+        Some(Message {
+            provider: Provider::Matrix,
+            event_id: event_id.into(),
+            sender_id: sender.into(),
+            conversation_id: room.into(),
+            thread_id: thread.clone(),
+            text: body.into(),
+            destination: Box::new(Destination::Matrix {
+                connector: self.connector.clone(),
+                room: room.into(),
+                event: event_id.into(),
+                thread,
+            }),
+        })
+    }
+
+    async fn encrypted(&self, room: &str) -> Result<bool, Error> {
+        // A successful member-only state read is required; do not treat a
+        // transport/proxy error as a missing encryption state event.
+        let value = http::body_json(
+            self.client
+                .get(endpoint(&self.base, &["rooms", room, "state"])?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone()),
+        )
+        .await?;
+        let state = value.as_array().ok_or(Error::Payload)?;
+        if state.iter().any(|event| event["type"].as_str().is_none()) {
+            return Err(Error::Payload);
+        }
+        Ok(state
+            .iter()
+            .any(|event| event["type"] == "m.room.encryption"))
+    }
+}
+
+impl Reply for Matrix {
+    async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        let (room, event, thread) = match to.destination.as_ref() {
+            Destination::Matrix {
+                connector,
+                room,
+                event,
+                thread,
+            } if Arc::ptr_eq(connector, &self.connector) => (room, event, thread),
+            _ => return Err(Error::WrongDestination),
+        };
+        check_text(text, 4000)?;
+        // Recheck state before sending. Matrix provides no atomic
+        // "send only if unencrypted" operation, so a simultaneous state
+        // transition is outside this client's guarantee.
+        if self.encrypted(room).await? {
+            return Err(Error::ProviderRejected);
+        }
+        let mut relation = json!({"m.in_reply_to":{"event_id":event}});
+        if let Some(root) = thread {
+            relation["rel_type"] = json!("m.thread");
+            relation["event_id"] = json!(root);
+            relation["is_falling_back"] = json!(false);
+        }
+        let transaction = uuid::Uuid::new_v4().to_string();
+        let response = http::body_json(
+            self.client
+                .put(endpoint(
+                    &self.base,
+                    &["rooms", room, "send", "m.room.message", &transaction],
+                )?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+                .json(&json!({
+                    "msgtype":"m.text",
+                    "body":text,
+                    "m.relates_to":relation,
+                    "m.mentions":{"user_ids":[],"room":false}
+                })),
+        )
+        .await?;
+        let message_id = id(&response["event_id"], '$').ok_or(Error::Payload)?.into();
+        Ok(Receipt { message_id })
+    }
+}
+
+fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, Error> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::Configuration)?
+        .pop_if_empty()
+        .extend(["_matrix", "client", "v3"])
+        .extend(segments);
+    Ok(url)
+}
+
+fn valid_id(s: &str, sigil: char) -> bool {
+    s.len() <= 255
+        && s.strip_prefix(sigil).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.bytes().all(|b| {
+                    b.is_ascii_graphic()
+                        && (sigil == '$' || !matches!(b, b'/' | b'\\' | b'?' | b'#'))
+                })
+        })
+}
+
+fn id(value: &Value, sigil: char) -> Option<&str> {
+    value.as_str().filter(|s| valid_id(s, sigil))
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty() && cursor.len() <= 4096 && !cursor.chars().any(char::is_control)
+}
+
+fn without_reply_fallback(body: &str) -> &str {
+    // Legacy fallback begins with the quoted Matrix sender, not just a
+    // generic quote. Preserve a modern reply whose real body begins "> ".
+    let quote = body
+        .strip_prefix("> <@")
+        .or_else(|| body.strip_prefix("> * <@"));
+    if !quote
+        .and_then(|q| q.lines().next())
+        .and_then(|line| line.split_once('>'))
+        .is_some_and(|(sender, _)| {
+            sender
+                .split_once(':')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        })
+    {
+        return body;
+    }
+    let mut remaining = body;
+    while remaining.starts_with("> ") {
+        let Some((_, rest)) = remaining.split_once('\n') else {
+            return body;
+        };
+        remaining = rest;
+    }
+    if remaining.len() == body.len() {
+        return body;
+    }
+    remaining
+        .strip_prefix('\n')
+        .or_else(|| remaining.strip_prefix("\r\n"))
+        .unwrap_or(body)
+}
+
+#[cfg(test)]
+mod tests;

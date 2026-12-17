@@ -1,0 +1,314 @@
+//! Mattermost bot transport for authenticated WebSocket posts and REST replies.
+use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Url, header::HeaderValue};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message as Frame, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const FRAME_LIMIT: usize = 2 * 1024 * 1024;
+const QUEUE_CAPACITY: usize = 64;
+const REPLY_LIMIT: usize = 4000;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub struct Mattermost {
+    api: Url,
+    auth: HeaderValue,
+    bot_id: String,
+    client: reqwest::Client,
+}
+
+impl Mattermost {
+    /// Configure a trusted Mattermost site URL, bot token, and bot user ID.
+    /// Supports sites installed under a URL subpath, for example
+    /// `https://chat.example.org/mattermost`. Tokens are never redirected to
+    /// another host, and plain HTTP is not supported.
+    pub fn new(base_url: &str, token: &str, bot_id: impl Into<String>) -> Result<Self, Error> {
+        let bot_id = bot_id.into();
+        let mut api = Url::parse(base_url).map_err(|_| Error::Configuration)?;
+        let accepted_scheme = api.scheme() == "https"
+            || (cfg!(test) && api.scheme() == "http" && api.host_str() == Some("127.0.0.1"));
+        if !accepted_scheme
+            || !api.has_host()
+            || !api.username().is_empty()
+            || api.password().is_some()
+            || api.query().is_some()
+            || api.fragment().is_some()
+            || token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || !valid_id(&bot_id)
+        {
+            return Err(Error::Configuration);
+        }
+        api.path_segments_mut()
+            .map_err(|_| Error::Configuration)?
+            .pop_if_empty()
+            .extend(["api", "v4"]);
+        let mut auth =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
+        auth.set_sensitive(true);
+        Ok(Self {
+            api,
+            auth,
+            bot_id,
+            client: http::client(IO_TIMEOUT)?,
+        })
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Url {
+        let mut endpoint = self.api.clone();
+        endpoint
+            .path_segments_mut()
+            .expect("Mattermost API URL always has hierarchical path segments")
+            .extend(segments.iter().copied());
+        endpoint
+    }
+
+    /// Open a WebSocket using the bot token in the upgrade request. Confirms
+    /// that the token is for the configured bot, then checks the authenticated
+    /// hello before ingesting posts. Reconnection/backfill is caller-owned.
+    pub async fn connect(&self) -> Result<Gateway, Error> {
+        let bot = http::body_json(
+            self.client
+                .get(self.endpoint(&["users", "me"]))
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone()),
+        )
+        .await?;
+        if bot["id"].as_str() != Some(self.bot_id.as_str()) || bot["is_bot"] != true {
+            return Err(Error::Authentication);
+        }
+
+        let mut ws_url = self.endpoint(&["websocket"]);
+        let ws_scheme = if ws_url.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        };
+        ws_url
+            .set_scheme(ws_scheme)
+            .map_err(|_| Error::Configuration)?;
+        let mut request = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| Error::Configuration)?;
+        request
+            .headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, self.auth.clone());
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(FRAME_LIMIT))
+            .max_frame_size(Some(FRAME_LIMIT));
+        let (mut socket, _) = tokio::time::timeout(
+            IO_TIMEOUT,
+            connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| Error::GatewayTimeout)?
+        .map_err(|_| Error::Transport)?;
+        let hello = tokio::time::timeout(IO_TIMEOUT, receive(&mut socket))
+            .await
+            .map_err(|_| Error::GatewayTimeout)??;
+        if hello["event"] != "hello"
+            || hello["broadcast"]["user_id"].as_str() != Some(self.bot_id.as_str())
+        {
+            return Err(Error::Authentication);
+        }
+        let (events, inbox) = mpsc::channel(QUEUE_CAPACITY);
+        let driver = tokio::spawn(drive(
+            socket,
+            self.api.as_str().into(),
+            self.bot_id.clone(),
+            events,
+        ));
+        Ok(Gateway {
+            inbox,
+            driver: Some(driver),
+        })
+    }
+}
+
+/// Ordered events from one authenticated Mattermost WebSocket connection.
+pub struct Gateway {
+    inbox: mpsc::Receiver<Message>,
+    driver: Option<JoinHandle<Result<(), Error>>>,
+}
+
+impl Gateway {
+    /// Wait for an event. The socket keeps servicing ping frames independently
+    /// of the caller. Drop the connection after a terminal error.
+    pub async fn next_message(&mut self) -> Result<Message, Error> {
+        if let Some(message) = self.inbox.recv().await {
+            return Ok(message);
+        }
+        if let Some(driver) = &mut self.driver {
+            let result = driver.await;
+            self.driver = None;
+            result.map_err(|_| Error::GatewayClosed(None))??;
+        }
+        Err(Error::GatewayClosed(None))
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        if let Some(driver) = &self.driver {
+            driver.abort();
+        }
+    }
+}
+
+impl Reply for Mattermost {
+    async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        let (channel, root) = match to.destination.as_ref() {
+            Destination::Mattermost {
+                origin,
+                bot,
+                channel,
+                root,
+            } if origin == self.api.as_str() && bot == &self.bot_id => (channel, root),
+            _ => return Err(Error::WrongDestination),
+        };
+        check_text(text, REPLY_LIMIT)?;
+        // Mattermost interprets @ mentions even in plain HTTP post content.
+        // Separate the sigil from its text without adding a visible glyph.
+        let text = text.replace('@', "@\u{200b}");
+        check_text(&text, REPLY_LIMIT)?;
+        let result = http::body_json(
+            self.client
+                .post(self.endpoint(&["posts"]))
+                .query(&[("silent", "true")])
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+                .json(&json!({
+                    "channel_id": channel,
+                    "root_id": root,
+                    "message": text
+                })),
+        )
+        .await?;
+        Ok(Receipt {
+            message_id: id(&result["id"]).ok_or(Error::Payload)?.into(),
+        })
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() == 26
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| valid_id(value))
+}
+
+fn flagged(value: &Value) -> bool {
+    value == true || value == "true"
+}
+
+fn posted(packet: &Value, origin: &str, bot: &str) -> Option<Message> {
+    if packet["event"] != "posted" {
+        return None;
+    }
+    // Mattermost's posted event embeds an encoded Post object in data.post.
+    let post: Value = serde_json::from_str(packet["data"]["post"].as_str()?).ok()?;
+    if post["type"].as_str() != Some("")
+        || post["delete_at"]
+            .as_u64()
+            .is_some_and(|deleted| deleted != 0)
+        || flagged(&post["props"]["from_bot"])
+        || flagged(&post["props"]["from_webhook"])
+    {
+        return None;
+    }
+    let event = id(&post["id"])?;
+    let sender = id(&post["user_id"])?;
+    let channel = id(&post["channel_id"])?;
+    let root = match post["root_id"].as_str()? {
+        "" => event,
+        root if valid_id(root) => root,
+        _ => return None,
+    };
+    let text = post["message"].as_str()?;
+    if sender == bot || text.trim().is_empty() {
+        return None;
+    }
+    if packet["broadcast"]["channel_id"]
+        .as_str()
+        .is_some_and(|broadcast| !broadcast.is_empty() && broadcast != channel)
+    {
+        return None;
+    }
+    Some(Message {
+        provider: Provider::Mattermost,
+        event_id: event.into(),
+        sender_id: sender.into(),
+        conversation_id: channel.into(),
+        thread_id: (root != event).then(|| root.into()),
+        text: text.into(),
+        destination: Box::new(Destination::Mattermost {
+            origin: origin.into(),
+            bot: bot.into(),
+            channel: channel.into(),
+            root: root.into(),
+        }),
+    })
+}
+
+async fn receive(socket: &mut Socket) -> Result<Value, Error> {
+    loop {
+        let frame = tokio::time::timeout(IDLE_TIMEOUT, socket.next())
+            .await
+            .map_err(|_| Error::GatewayTimeout)?;
+        match frame {
+            Some(Ok(Frame::Text(text))) => {
+                return serde_json::from_str(&text).map_err(|_| Error::Payload);
+            }
+            Some(Ok(Frame::Ping(_))) => {
+                // Tungstenite enqueues the pong when it receives the ping.
+                tokio::time::timeout(IO_TIMEOUT, socket.flush())
+                    .await
+                    .map_err(|_| Error::GatewayTimeout)?
+                    .map_err(|_| Error::Transport)?;
+            }
+            Some(Ok(Frame::Pong(_))) => {}
+            Some(Ok(Frame::Close(close))) => {
+                return Err(Error::GatewayClosed(close.map(|close| close.code.into())));
+            }
+            Some(Ok(_)) => return Err(Error::Payload),
+            Some(Err(_)) | None => return Err(Error::GatewayClosed(None)),
+        }
+    }
+}
+
+async fn drive(
+    mut socket: Socket,
+    origin: String,
+    bot: String,
+    events: mpsc::Sender<Message>,
+) -> Result<(), Error> {
+    loop {
+        tokio::select! {
+            _ = events.closed() => return Ok(()),
+            packet = receive(&mut socket) => {
+                if let Some(event) = posted(&packet?, &origin, &bot) {
+                    events.try_send(event).map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => Error::GatewayBackpressure,
+                        mpsc::error::TrySendError::Closed(_) => Error::GatewayClosed(None),
+                    })?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

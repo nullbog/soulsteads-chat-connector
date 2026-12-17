@@ -1,0 +1,454 @@
+//! Official WhatsApp Business Cloud API, using Meta's signed Webhooks.
+use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+use hmac::{Hmac, Mac};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{collections::HashSet, time::Duration};
+
+const GRAPH_API: &str = "https://graph.facebook.com/v26.0";
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const MAX_CHALLENGE: usize = 256;
+type Signature = Hmac<Sha256>;
+
+pub struct WhatsApp {
+    client: reqwest::Client,
+    authorization: HeaderValue,
+    app_secret: String,
+    verify_tag: [u8; 32],
+    account: String,
+    phone: String,
+    origin: String,
+}
+
+impl WhatsApp {
+    /// Configure one WhatsApp Business Account and business phone number.
+    /// The account and phone are numeric Graph IDs, not phone numbers.
+    pub fn new(
+        access_token: impl AsRef<str>,
+        app_secret: impl Into<String>,
+        verify_token: impl AsRef<str>,
+        business_account_id: impl Into<String>,
+        phone_number_id: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let token = access_token.as_ref();
+        let verify_token = verify_token.as_ref();
+        let app_secret = app_secret.into();
+        let account = business_account_id.into();
+        let phone = phone_number_id.into();
+        if !credential(token)
+            || !credential(&app_secret)
+            || !credential(verify_token)
+            || !numeric_id(&account)
+            || !numeric_id(&phone)
+        {
+            return Err(Error::Configuration);
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let mut verifier = verifier(&app_secret);
+        verifier.update(verify_token.as_bytes());
+        let verify_tag = verifier.finalize().into_bytes().into();
+        Ok(Self {
+            client: http::client(Duration::from_secs(15))?,
+            authorization,
+            app_secret,
+            verify_tag,
+            account,
+            phone,
+            origin: GRAPH_API.into(),
+        })
+    }
+
+    /// Verify decoded GET parameters and return the exact body to echo.
+    /// Compare a fixed-length tag instead of comparing the tokens directly.
+    pub fn challenge<'a>(
+        &self,
+        mode: &str,
+        token: &str,
+        challenge: &'a str,
+    ) -> Result<&'a str, Error> {
+        if mode != "subscribe" || !credential(token) {
+            return Err(Error::Authentication);
+        }
+        let mut candidate = verifier(&self.app_secret);
+        candidate.update(token.as_bytes());
+        candidate
+            .verify_slice(&self.verify_tag)
+            .map_err(|_| Error::Authentication)?;
+        if challenge.is_empty()
+            || challenge.len() > MAX_CHALLENGE
+            || !challenge.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(Error::Payload);
+        }
+        Ok(challenge)
+    }
+
+    /// Authenticate the exact raw POST body with X-Hub-Signature-256 before
+    /// parsing. An authenticated delivery can contain zero or many messages.
+    /// Persist event IDs yourself to deduplicate across deliveries/restarts.
+    pub fn events(&self, header: &str, body: &[u8]) -> Result<Vec<Message>, Error> {
+        if body.len() > MAX_BODY {
+            return Err(Error::Payload);
+        }
+        let signature = signature_bytes(header).ok_or(Error::Authentication)?;
+        let mut mac = verifier(&self.app_secret);
+        mac.update(body);
+        mac.verify_slice(&signature)
+            .map_err(|_| Error::Authentication)?;
+
+        let payload: Value = serde_json::from_slice(body).map_err(|_| Error::Payload)?;
+        if !payload.is_object() {
+            return Err(Error::Payload);
+        }
+        if payload["object"] != "whatsapp_business_account" {
+            return Ok(Vec::new());
+        }
+
+        let mut seen = HashSet::new();
+        let mut events = Vec::new();
+        for entry in array(&payload["entry"]) {
+            if entry["id"].as_str() != Some(&self.account) {
+                continue;
+            }
+            for change in array(&entry["changes"]) {
+                let value = &change["value"];
+                if change["field"] != "messages"
+                    || value["messaging_product"] != "whatsapp"
+                    || value["metadata"]["phone_number_id"].as_str() != Some(&self.phone)
+                    || !value["group_id"].is_null()
+                {
+                    continue;
+                }
+                for item in array(&value["messages"]) {
+                    if item["type"] != "text"
+                        || !item["group_id"].is_null()
+                        || !item["context"]["group_id"].is_null()
+                        || (!item["recipient_type"].is_null()
+                            && item["recipient_type"] != "individual")
+                    {
+                        continue;
+                    }
+                    let (Some(contact), Some(message), Some(text)) = (
+                        sender(item),
+                        item["id"].as_str().filter(|s| message_id(s)),
+                        item["text"]["body"].as_str().filter(|s| {
+                            !s.trim().is_empty() && s.encode_utf16().take(4097).count() <= 4096
+                        }),
+                    ) else {
+                        continue;
+                    };
+                    if !seen.insert(message) {
+                        continue;
+                    }
+                    events.push(Message {
+                        provider: Provider::WhatsApp,
+                        event_id: message.into(),
+                        sender_id: contact.into(),
+                        conversation_id: contact.into(),
+                        thread_id: None,
+                        text: text.into(),
+                        destination: Box::new(Destination::WhatsApp {
+                            account: self.account.clone(),
+                            phone: self.phone.clone(),
+                            contact: contact.into(),
+                            message: message.into(),
+                        }),
+                    });
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+impl Reply for WhatsApp {
+    async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        let (contact, message) = match to.destination.as_ref() {
+            Destination::WhatsApp {
+                account,
+                phone,
+                contact,
+                message,
+            } if account == &self.account && phone == &self.phone => (contact, message),
+            _ => return Err(Error::WrongDestination),
+        };
+        check_text(text, 4096)?;
+        let mut payload = json!({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "context": {"message_id": message},
+            "type": "text",
+            "text": {"body": text, "preview_url": false},
+        });
+        // Meta expects user IDs in 'recipient', phone numbers in 'to'. Use
+        // exactly one; an ordinary phone number takes precedence if both exist.
+        let recipient_key = if business_user_id(contact) {
+            "recipient"
+        } else {
+            "to"
+        };
+        payload[recipient_key] = json!(contact);
+        let value = http::body_json(
+            self.client
+                .post(format!("{}/{}/messages", self.origin, self.phone))
+                .header(AUTHORIZATION, self.authorization.clone())
+                .json(&payload),
+        )
+        .await?;
+        let id = value["messages"][0]["id"]
+            .as_str()
+            .filter(|s| message_id(s))
+            .ok_or(Error::Payload)?;
+        Ok(Receipt {
+            message_id: id.into(),
+        })
+    }
+}
+
+fn array(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn credential(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn numeric_id(value: &str) -> bool {
+    (1..=32).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn business_user_id(value: &str) -> bool {
+    let Some((country, suffix)) = value.split_once('.') else {
+        return false;
+    };
+    country.len() == 2
+        && country.bytes().all(|byte| byte.is_ascii_uppercase())
+        && (1..=128).contains(&suffix.len())
+        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn sender(item: &Value) -> Option<&str> {
+    item["from_user_id"]
+        .as_str()
+        .filter(|value| business_user_id(value))
+        .or_else(|| item["from"].as_str().filter(|value| numeric_id(value)))
+}
+
+fn message_id(value: &str) -> bool {
+    value.starts_with("wamid.")
+        && (7..=512).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn verifier(secret: &str) -> Signature {
+    Signature::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length")
+}
+
+fn signature_bytes(header: &str) -> Option<[u8; 32]> {
+    let hex = header.strip_prefix("sha256=")?.as_bytes();
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |byte| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut bytes = [0; 32];
+    for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::server;
+
+    fn bot(account: &str, phone: &str) -> WhatsApp {
+        WhatsApp::new("access-fixture", "app-secret", "verify-me", account, phone).unwrap()
+    }
+
+    fn sign(body: &[u8]) -> String {
+        let mut hmac = verifier("app-secret");
+        hmac.update(body);
+        format!("sha256={:x}", hmac.finalize().into_bytes())
+    }
+
+    fn event(id: &str, from: &str) -> Value {
+        json!({"from":from,"id":id,"type":"text","text":{"body":"ping"}})
+    }
+
+    fn entry(account: &str, phone: &str, messages: Vec<Value>) -> Value {
+        json!({"id":account,"changes":[{
+            "field":"messages",
+            "value":{"messaging_product":"whatsapp","metadata":{"phone_number_id":phone},"messages":messages}
+        }]})
+    }
+
+    #[test]
+    fn validates_challenge_and_authenticates_exact_raw_bytes() {
+        let bot = bot("1234", "5678");
+        assert_eq!(bot.challenge("subscribe", "verify-me", "001"), Ok("001"));
+        assert_eq!(
+            bot.challenge("subscribe", "verify-mE", "001"),
+            Err(Error::Authentication)
+        );
+        assert_eq!(
+            bot.challenge("publish", "verify-me", "001"),
+            Err(Error::Authentication)
+        );
+        assert_eq!(
+            bot.challenge("subscribe", "verify-me", ""),
+            Err(Error::Payload)
+        );
+        // OpenSSL fixture for key "app-secret" and bytes "{}".
+        let body = br#"{}"#;
+        let signature = "sha256=bd9549eb87a414d3df28b5a60ea86d4a11e2f1c6258edbd18f56d3c23c0f908d";
+        assert!(bot.events(signature, body).unwrap().is_empty());
+        assert!(matches!(
+            bot.events(signature, br#"{ }"#),
+            Err(Error::Authentication)
+        ));
+        assert!(matches!(
+            bot.events("sha256=z", body),
+            Err(Error::Authentication)
+        ));
+        assert!(matches!(
+            bot.events(signature, &vec![b' '; MAX_BODY + 1]),
+            Err(Error::Payload)
+        ));
+    }
+
+    #[tokio::test]
+    async fn processes_bound_batches_and_replies_with_exact_contact_and_context() {
+        let (url, requests) = server(vec![(
+            200,
+            "",
+            json!({"messages":[{"id":"wamid.sent"}]}).to_string(),
+        )]);
+        let mut connector = bot("1234", "5678");
+        connector.origin = url;
+        let payload = json!({
+            "object":"whatsapp_business_account",
+            "entry":[
+                entry("other", "5678", vec![event("wamid.other", "1212")]),
+                entry("1234", "9999", vec![event("wamid.phone", "1212")]),
+                entry("1234", "5678", vec![
+                    event("wamid.first", "15125550100"),
+                    event("wamid.first", "15125550100"),
+                    event("wamid.second", "15125550101"),
+                    event("wamid.path", "../123"),
+                    json!({"id":"wamid.group","from":"15125550100","type":"text",
+                        "text":{"body":"ping"},"group_id":"group-example"}),
+                    json!({"id":"wamid.image","from":"15125550100","type":"image"}),
+                    json!({"id":"wamid.status","status":"delivered"}),
+                ])
+            ]
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+        let events = connector.events(&sign(&body), &body).unwrap();
+        assert_eq!(
+            events.iter().map(Message::event_id).collect::<Vec<_>>(),
+            ["wamid.first", "wamid.second"]
+        );
+        assert_eq!(events[0].provider(), Provider::WhatsApp);
+        assert_eq!(events[1].sender_id(), "15125550101");
+        assert_eq!(events[1].conversation_id(), "15125550101");
+        assert_eq!(events[1].thread_id(), None);
+        assert_eq!(events[1].text(), "ping");
+        assert_eq!(
+            bot("9999", "5678").reply(&events[1], "pong").await,
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            bot("1234", "9999").reply(&events[1], "pong").await,
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            connector.reply(&events[1], &"q".repeat(4097)).await,
+            Err(Error::TextLimit)
+        );
+        assert_eq!(
+            connector
+                .reply(&events[1], "pong")
+                .await
+                .unwrap()
+                .message_id,
+            "wamid.sent"
+        );
+        let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(request.request, "POST /5678/messages HTTP/1.1\r\n");
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer access-fixture"))
+        );
+        assert_eq!(
+            request.body,
+            json!({
+                "messaging_product":"whatsapp","recipient_type":"individual","to":"15125550101",
+                "context":{"message_id":"wamid.second"},"type":"text",
+                "text":{"body":"pong","preview_url":false}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn username_only_bsuid_replies_use_recipient_without_phone_fallback() {
+        let (url, calls) = server(vec![(
+            200,
+            "",
+            json!({"messages":[{"id":"wamid.sent"}]}).to_string(),
+        )]);
+        let mut connector = bot("1234", "5678");
+        connector.origin = url;
+        let payload = json!({
+            "object":"whatsapp_business_account",
+            "entry":[entry("1234","5678",vec![
+                json!({"from_user_id":"US.Ab123","id":"wamid.username","type":"text","text":{"body":"ping"}}),
+                json!({"from_user_id":"US.Ab123","from":"15125550100","id":"wamid.both","type":"text","text":{"body":"ping"}}),
+                json!({"from_user_id":"US.bad/path","id":"wamid.ignored","type":"text","text":{"body":"ping"}}),
+            ])]
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+        let events = connector.events(&sign(&body), &body).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.sender_id() == "US.Ab123"));
+        connector.reply(&events[0], "pong").await.unwrap();
+        let call = calls.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(call.body["recipient"], "US.Ab123");
+        assert!(call.body.get("to").is_none());
+        assert_eq!(call.body["context"]["message_id"], "wamid.username");
+    }
+
+    #[tokio::test]
+    async fn graph_rejection_does_not_fall_back_to_an_unquoted_message() {
+        let (url, requests) = server(vec![(
+            400,
+            "",
+            r#"{"error":{"message":"rejected"}}"#.into(),
+        )]);
+        let mut connector = bot("1234", "5678");
+        connector.origin = url;
+        let body = serde_json::to_vec(&json!({
+            "object":"whatsapp_business_account",
+            "entry":[entry("1234","5678",vec![event("wamid.original", "15125550100")])]
+        }))
+        .unwrap();
+        let events = connector.events(&sign(&body), &body).unwrap();
+        assert_eq!(
+            connector.reply(&events[0], "pong").await,
+            Err(Error::Rejected(400))
+        );
+        let call = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(call.body["context"]["message_id"], "wamid.original");
+        assert!(requests.try_recv().is_err());
+    }
+}
