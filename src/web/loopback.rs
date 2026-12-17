@@ -44,7 +44,7 @@ impl WebChat {
     }
 }
 
-fn exactly_one<'a>(headers: &'a HeaderMap, name: HeaderName) -> Option<&'a str> {
+fn exactly_one(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     let all = headers.get_all(name);
     let mut entries = all.iter();
     let value = entries.next()?.to_str().ok()?;
