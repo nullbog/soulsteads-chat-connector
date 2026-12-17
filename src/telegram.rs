@@ -4,6 +4,8 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod deferred;
+
 pub struct Telegram {
     client: Client,
     origin: String,
@@ -24,7 +26,8 @@ impl Telegram {
     pub fn new(token: impl Into<String>) -> Result<Self, Error> {
         let token = token.into();
         let (id, secret) = token.split_once(':').ok_or(Error::Configuration)?;
-        if id.parse::<u64>().ok().filter(|id| *id > 0).is_none()
+        if id.len() > 20
+            || id.parse::<u64>().ok().filter(|id| *id > 0).is_none()
             || secret.is_empty()
             || secret.len() > 128
             || !secret
@@ -141,6 +144,18 @@ impl Reply for Telegram {
             } if bot == &self.bot_id => (chat, message, topic),
             _ => return Err(Error::WrongDestination),
         };
+        self.send_reply(*chat, *message, *topic, text).await
+    }
+}
+
+impl Telegram {
+    async fn send_reply(
+        &self,
+        chat: i64,
+        message: i64,
+        topic: Option<i64>,
+        text: &str,
+    ) -> Result<Receipt, Error> {
         check_text(text, 4096)?;
         let mut body = json!({
             "chat_id":chat, "text":text,
@@ -232,6 +247,123 @@ mod tests {
         );
         assert!(reply.body.get("parse_mode").is_none());
         assert_eq!(reply.body["text"], "plain <text>");
+    }
+
+    const FIXTURE_KEY: [u8; 32] = [78; 32];
+
+    #[tokio::test]
+    async fn persisted_reply_survives_process_restart_and_keeps_exact_route() {
+        use std::{io::Write, process::Command, time::SystemTime};
+
+        let (url, calls) =
+            server(vec![
+            (200, "", json!({"ok":true,"result":[
+                {"update_id":71,"message":{"chat":{"id":-1005},"from":{"id":92,"is_bot":false},
+                    "message_id":11,"is_topic_message":true,"message_thread_id":8,
+                    "text":"private fixture message"}}
+            ]}).to_string()),
+            (200, "", json!({"ok":true,"result":{"message_id":14}}).to_string()),
+        ]);
+        let mut bot = Telegram::new("10:fixture-token").unwrap();
+        bot.origin = url.clone();
+        let batch = bot.poll(None, 0).await.unwrap();
+        let event = &batch.messages[0];
+        let sealed = bot.seal_reply(event, &FIXTURE_KEY).unwrap();
+        // No requests are made for invalid handles, even with a real fixture
+        // listening. The subsequent child send is the only outbound request.
+        assert!(!sealed.contains("fixture-token") && !sealed.contains(event.text()));
+        let mut other = Telegram::new("20:other-token").unwrap();
+        other.origin = url.clone();
+        assert_eq!(
+            other.seal_reply(event, &FIXTURE_KEY),
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            other.reply_to_sealed(&sealed, &FIXTURE_KEY, "pong").await,
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            bot.reply_to_sealed(&sealed, &[3; 32], "pong").await,
+            Err(Error::Authentication)
+        );
+        assert_eq!(
+            bot.reply_to_sealed(&sealed.replace("-1005", "-1006"), &FIXTURE_KEY, "pong")
+                .await,
+            Err(Error::Authentication)
+        );
+        assert_eq!(
+            bot.reply_to_sealed(&"x".repeat(1024), &FIXTURE_KEY, "pong")
+                .await,
+            Err(Error::Authentication)
+        );
+
+        drop(batch);
+        drop(bot);
+        let path = std::env::temp_dir().join(format!(
+            "soulsteads-chat-deferred-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(sealed.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "telegram::tests::deferred_fixture_worker",
+            ])
+            .env("CHAT_TEST_REPLY_FILE", &path)
+            .env("CHAT_TEST_REPLY_ORIGIN", &url)
+            .output();
+        std::fs::remove_file(&path).unwrap();
+        let output = child.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+
+        assert!(calls.recv().unwrap().request.contains("getUpdates"));
+        let sent = calls.recv().unwrap();
+        assert!(
+            sent.request
+                .starts_with("POST /bot10:rotated-token/sendMessage ")
+        );
+        assert_eq!(
+            sent.body,
+            json!({
+                "chat_id":-1005, "message_thread_id":8, "text":"pong after restart",
+                "reply_parameters":{"message_id":11,"allow_sending_without_reply":false},
+                "link_preview_options":{"is_disabled":true}
+            })
+        );
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "helper run by the restart integration test"]
+    async fn deferred_fixture_worker() {
+        let path = std::env::var_os("CHAT_TEST_REPLY_FILE").expect("restart test must set file");
+        let origin = std::env::var("CHAT_TEST_REPLY_ORIGIN").expect("restart test must set origin");
+        assert!(origin.starts_with("http://127.0.0.1:"));
+        let sealed = std::fs::read_to_string(path).unwrap();
+        let mut fresh = Telegram::new("10:rotated-token").unwrap();
+        fresh.origin = origin;
+        let receipt = fresh
+            .reply_to_sealed(&sealed, &FIXTURE_KEY, "pong after restart")
+            .await
+            .unwrap();
+        assert_eq!(receipt.message_id, "14");
     }
 
     #[tokio::test]
