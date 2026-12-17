@@ -25,7 +25,7 @@ fn tag(value: &str) -> Result<[u8; 32], Error> {
         _ => Err(Error::Authentication),
     };
     let mut tag = [0; 32];
-    for (i, pair) in raw.chunks_exact(2).enumerate() {
+    for (i, pair) in raw.as_chunks::<2>().0.iter().enumerate() {
         tag[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Ok(tag)
