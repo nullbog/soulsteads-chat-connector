@@ -194,8 +194,38 @@ fn decode_signature(signature: &str) -> Option<[u8; 32]> {
     Some(result)
 }
 
+impl crate::Typing for Slack {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        match to.destination.as_ref() {
+            Destination::Slack { team, app, .. } if team == &self.workspace && app == &self.app => {
+                // Events API/Web API connector, not a legacy RTM session.
+                Ok(crate::TypingOutcome::Unsupported)
+            }
+            _ => Err(Error::WrongDestination),
+        }
+    }
+}
+
 impl Reply for Slack {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
+        self.send_reply(to, text, false).await
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Slack {
+            return Err(Error::WrongDestination);
+        }
+        self.send_reply(to, text.body(), true).await
+    }
+}
+
+impl Slack {
+    async fn send_reply(&self, to: &Message, text: &str, mrkdwn: bool) -> Result<Receipt, Error> {
         let (channel, root) = match to.destination.as_ref() {
             Destination::Slack {
                 team,
@@ -208,12 +238,18 @@ impl Reply for Slack {
         check_text(text, 4000)?;
         // Encode Slack's control characters so reply text cannot become
         // a structured mention or a labeled link.
-        let text = text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let escaped;
+        let text = if mrkdwn {
+            text
+        } else {
+            escaped = text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            &escaped
+        };
         let body = json!({"channel":channel,"thread_ts":root,"text":text,
-            "mrkdwn":false,"parse":"none","link_names":false,"unfurl_links":false,"unfurl_media":false});
+            "mrkdwn":mrkdwn,"parse":"none","link_names":false,"unfurl_links":false,"unfurl_media":false});
         let value = http::json(
             self.client
                 .post(format!("{}/api/chat.postMessage", self.origin))
@@ -298,6 +334,51 @@ mod tests {
         assert_eq!(call.body["text"], "plain *text* &lt;@U99&gt; &amp;");
     }
 
+    #[tokio::test]
+    async fn generic_response_and_tool_preview_use_slack_markup_in_the_original_thread() {
+        use crate::{
+            Chat,
+            format::{ToolPreview, ToolStatus},
+        };
+        let response = (200, "", json!({"ok":true,"ts":"168000.0003"}).to_string());
+        let (origin, calls) = server(vec![response.clone(), response]);
+        let mut slack = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
+        slack.origin = origin;
+        let Ingress::Message(incoming) = event(&slack, fixture()).unwrap() else {
+            panic!("missing signed message");
+        };
+        slack
+            .respond(&incoming, "**Ready** `BUILD_OK` <@U99>")
+            .await
+            .unwrap();
+        slack
+            .show_tool(
+                &incoming,
+                "exec_command",
+                ToolStatus::Completed,
+                ToolPreview {
+                    command: Some("cargo test --locked"),
+                    ..ToolPreview::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reply = calls.recv().unwrap();
+        let tool = calls.recv().unwrap();
+        for call in [&reply, &tool] {
+            assert_eq!(call.body["channel"], "C40");
+            assert_eq!(call.body["thread_ts"], "168000.0001");
+            assert_eq!(call.body["mrkdwn"], true);
+            assert_eq!(call.body["link_names"], false);
+        }
+        let text = reply.body["text"].as_str().unwrap();
+        assert!(text.starts_with("*Ready* `BUILD_OK` "));
+        assert!(text.contains("&lt;") && !text.contains("<@U99>"));
+        let text = tool.body["text"].as_str().unwrap();
+        assert!(text.contains("💻 Terminal") && text.contains("cargo test --locked"));
+        assert!(!text.contains("Output"));
+    }
+
     #[test]
     fn signature_gate_challenge_root_message_and_bot_filter() {
         let bot = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
@@ -333,5 +414,21 @@ mod tests {
         assert_eq!(incoming.thread_id(), Some("168000.0002"));
         root["event"]["bot_id"] = json!("B90");
         assert!(matches!(event(&bot, root).unwrap(), Ingress::Ignored));
+    }
+
+    #[tokio::test]
+    async fn events_api_typing_does_not_post_to_slack() {
+        use crate::{Typing, TypingOutcome};
+        let (url, calls) = server(vec![]);
+        let mut bot = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
+        bot.origin = url.clone();
+        let mut other = Slack::new("xoxb-test", "test-signing-key", "T11", "A20").unwrap();
+        other.origin = url;
+        let Ingress::Message(incoming) = event(&bot, fixture()).unwrap() else {
+            panic!("missing text event");
+        };
+        assert_eq!(other.typing(&incoming).await, Err(Error::WrongDestination));
+        assert_eq!(bot.typing(&incoming).await, Ok(TypingOutcome::Unsupported));
+        assert!(calls.try_recv().is_err());
     }
 }

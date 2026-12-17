@@ -148,6 +148,50 @@ async fn exact_sync_checkpoint_and_two_reply_routes() {
 }
 
 #[tokio::test]
+async fn generic_response_provides_html_and_plain_fallback_in_the_same_thread() {
+    use crate::Chat;
+    let mut threaded = event("$target", "ping");
+    threaded["content"]["m.relates_to"] =
+        json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$prior"}});
+    let (origin, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(
+            json!({"next_batch":"since-2","rooms":{"join":{(ROOM):{"timeline":{"events":[threaded]}}}}}),
+        ),
+        ok(json!([])),
+        ok(json!([])),
+        ok(json!({"event_id":"$response"})),
+    ]);
+    let matrix = Matrix::connect(&origin, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    let batch = matrix.sync(Some("since-1")).await.unwrap();
+    matrix
+        .respond(&batch.messages[0], "**Ready** `BUILD_OK`")
+        .await
+        .unwrap();
+    for name in ["whoami", "sync?", "/state ", "/state "] {
+        assert!(next(&calls).request.contains(name));
+    }
+    let reply = next(&calls);
+    assert_eq!(reply.body["format"], "org.matrix.custom.html");
+    assert_eq!(reply.body["body"], "Ready BUILD_OK");
+    assert_eq!(
+        reply.body["formatted_body"],
+        "<b>Ready</b> <code>BUILD_OK</code>"
+    );
+    assert_eq!(reply.body["m.relates_to"]["event_id"], "$root");
+    assert_eq!(
+        reply.body["m.relates_to"]["m.in_reply_to"]["event_id"],
+        "$target"
+    );
+    assert_eq!(
+        reply.body["m.mentions"],
+        json!({"user_ids":[],"room":false})
+    );
+}
+
+#[tokio::test]
 async fn refuses_cross_instance_and_encrypted_replies_without_sending() {
     let crypto = json!([{"type":"m.room.encryption","state_key":"","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]);
     let (base, calls) = server(vec![
@@ -240,4 +284,41 @@ new"
         "new"
     );
     assert!(valid_id("$legacy/base64:+", '$'));
+}
+
+#[tokio::test]
+async fn typing_never_broadens_a_matrix_thread_or_targets_encrypted_rooms() {
+    use crate::{Typing, TypingOutcome};
+    let (url, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(json!([])),
+        ok(json!({})),
+        ok(json!([{"type":"m.room.encryption","content":{}}])),
+    ]);
+    let bot = Matrix::connect(&url, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    let other = Matrix::connect(&url, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    let mut threaded = event("$threaded", "ping");
+    threaded["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root"});
+    let threaded = bot.message(ROOM, &threaded).unwrap();
+    let room = bot.message(ROOM, &event("$plain", "ping")).unwrap();
+    assert_eq!(other.typing(&room).await, Err(Error::WrongDestination));
+    assert_eq!(bot.typing(&threaded).await, Ok(TypingOutcome::Unsupported));
+    assert_eq!(bot.typing(&room).await, Ok(TypingOutcome::Sent));
+    assert_eq!(bot.typing(&room).await, Err(Error::ProviderRejected));
+    assert!(next(&calls).request.contains("/whoami "));
+    assert!(next(&calls).request.contains("/whoami "));
+    assert!(next(&calls).request.contains("/state "));
+    let call = next(&calls);
+    assert!(
+        call.request
+            .starts_with("PUT /_matrix/client/v3/rooms/!room:localhost/typing/@bot:localhost ")
+    );
+    assert_eq!(call.body, json!({"typing":true,"timeout":5000}));
+    assert!(next(&calls).request.contains("/state "));
+    assert!(calls.try_recv().is_err());
 }

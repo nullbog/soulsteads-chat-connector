@@ -15,6 +15,9 @@ use tokio_tungstenite::{
     tungstenite::{Message as Frame, protocol::WebSocketConfig},
 };
 
+mod listener;
+pub use listener::{GapReason, Listener, ListenerError, ListenerEvent};
+
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const API: &str = "https://discord.com/api/v10";
 const FRAME_LIMIT: usize = 2 * 1024 * 1024;
@@ -297,6 +300,26 @@ impl Drop for Gateway {
     }
 }
 
+impl crate::Typing for Discord {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        let channel = match to.destination.as_ref() {
+            Destination::Discord { bot, channel, .. } if bot == &self.bot_id => channel,
+            _ => return Err(Error::WrongDestination),
+        };
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Bot {}", self.token))
+                .map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        http::checked(
+            self.client
+                .post(format!("{}/channels/{channel}/typing", self.api))
+                .header(reqwest::header::AUTHORIZATION, authorization),
+        )
+        .await?;
+        Ok(crate::TypingOutcome::Sent)
+    }
+}
+
 impl Reply for Discord {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
         let (channel, message) = match to.destination.as_ref() {
@@ -328,6 +351,18 @@ impl Reply for Discord {
         Ok(Receipt {
             message_id: id.into(),
         })
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::Discord {
+            return Err(Error::WrongDestination);
+        }
+        self.reply(to, text.body()).await
     }
 }
 

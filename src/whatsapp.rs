@@ -164,6 +164,53 @@ impl WhatsApp {
     }
 }
 
+impl crate::Typing for WhatsApp {
+    async fn typing(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        match to.destination.as_ref() {
+            Destination::WhatsApp { account, phone, .. }
+                if account == &self.account && phone == &self.phone =>
+            {
+                // Do not send a read receipt as a side effect of generic typing.
+                Ok(crate::TypingOutcome::Unsupported)
+            }
+            _ => Err(Error::WrongDestination),
+        }
+    }
+}
+
+impl WhatsApp {
+    /// Explicitly mark this message as read AND signal typing. The two actions
+    /// are inseparable on the WhatsApp Business Cloud API. Unlike the common
+    /// `Typing::typing` method, this sends a read receipt to the sender.
+    pub async fn typing_and_mark_read(&self, to: &Message) -> Result<crate::TypingOutcome, Error> {
+        let message = match to.destination.as_ref() {
+            Destination::WhatsApp {
+                account,
+                phone,
+                message,
+                ..
+            } if account == &self.account && phone == &self.phone => message,
+            _ => return Err(Error::WrongDestination),
+        };
+        let result = http::body_json(
+            self.client
+                .post(format!("{}/{}/messages", self.origin, self.phone))
+                .header(AUTHORIZATION, self.authorization.clone())
+                .json(&json!({
+                    "messaging_product": "whatsapp",
+                    "status": "read",
+                    "message_id": message,
+                    "typing_indicator": {"type": "text"}
+                })),
+        )
+        .await?;
+        if result["success"] != true {
+            return Err(Error::ProviderRejected);
+        }
+        Ok(crate::TypingOutcome::Sent)
+    }
+}
+
 impl Reply for WhatsApp {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
         let (contact, message) = match to.destination.as_ref() {
@@ -205,6 +252,18 @@ impl Reply for WhatsApp {
         Ok(Receipt {
             message_id: id.into(),
         })
+    }
+
+    #[cfg(feature = "formatting")]
+    async fn reply_formatted(
+        &self,
+        to: &Message,
+        text: &crate::format::FormattedText,
+    ) -> Result<Receipt, Error> {
+        if text.provider() != Provider::WhatsApp {
+            return Err(Error::WrongDestination);
+        }
+        self.reply(to, text.body()).await
     }
 }
 
@@ -450,5 +509,47 @@ mod tests {
         let call = requests.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(call.body["context"]["message_id"], "wamid.original");
         assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn generic_typing_does_not_mark_read_but_named_opt_in_uses_exact_stanza() {
+        use crate::{Typing, TypingOutcome};
+        let (url, calls) = server(vec![(200, "", json!({"success":true}).to_string())]);
+        let mut connector = bot("1234", "5678");
+        connector.origin = url.clone();
+        let mut other = bot("1234", "9999");
+        other.origin = url;
+        let payload = json!({"object":"whatsapp_business_account","entry":[
+            entry("1234","5678",vec![event("wamid.first","15125550100")])
+        ]});
+        let body = serde_json::to_vec(&payload).unwrap();
+        let events = connector.events(&sign(&body), &body).unwrap();
+        assert_eq!(other.typing(&events[0]).await, Err(Error::WrongDestination));
+        assert_eq!(
+            other.typing_and_mark_read(&events[0]).await,
+            Err(Error::WrongDestination)
+        );
+        assert_eq!(
+            connector.typing(&events[0]).await,
+            Ok(TypingOutcome::Unsupported)
+        );
+        assert!(calls.try_recv().is_err());
+        assert_eq!(
+            connector.typing_and_mark_read(&events[0]).await,
+            Ok(TypingOutcome::Sent)
+        );
+        let call = calls.recv().unwrap();
+        assert!(call.request.starts_with("POST /5678/messages "));
+        assert!(
+            call.headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("Authorization: Bearer access-fixture"))
+        );
+        assert_eq!(
+            call.body,
+            json!({"messaging_product":"whatsapp","status":"read",
+            "message_id":"wamid.first","typing_indicator":{"type":"text"}})
+        );
+        assert!(calls.try_recv().is_err());
     }
 }

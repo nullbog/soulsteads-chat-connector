@@ -1,6 +1,6 @@
 use soulsteads_chat::{
     Reply,
-    discord::{Discord, Scope},
+    discord::{Discord, ListenerEvent, Scope},
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -10,12 +10,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("DISCORD_BOT_TOKEN")?,
         std::env::var("DISCORD_BOT_USER_ID")?,
     )?;
-    let mut gateway = discord.connect(Scope::DirectMessages).await?;
+    let mut listener = discord.listen(Scope::DirectMessages).await?;
     eprintln!("Listening for direct messages from the allowed user.");
     loop {
-        let message = gateway.next_message().await?;
-        if message.sender_id() == allowed_user && message.text().trim() == "ping" {
-            discord.reply(&message, "pong").await?;
+        match listener.next_event().await? {
+            ListenerEvent::Message(message) => {
+                if message.sender_id() == allowed_user && message.text().trim() == "ping" {
+                    discord.reply(&message, "pong").await?;
+                }
+            }
+            ListenerEvent::Gap { reason, error } => {
+                return Err(format!(
+                    "Discord may have missed messages ({reason:?}): {error}. Restart explicitly to start a new session."
+                )
+                .into());
+            }
         }
     }
 }

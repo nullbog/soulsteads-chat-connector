@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use serde_json::json;
 use sha2::Sha256;
 use soulsteads_chat::{
-    Error, Message, Provider, Receipt, Reply,
+    Chat, Error, Message, Provider, Receipt, Reply, TypingOutcome,
     slack::{Ingress, Slack},
     whatsapp::WhatsApp,
 };
@@ -145,6 +145,21 @@ async fn one_handler_keeps_installations_and_reply_origins_separate() {
         None
     );
     assert_eq!(handler.accept(&w, &s1), None);
+
+    // Both connector types fit the same downstream agent-facing handler.
+    // A provider-specific size failure and unavailable typing never send.
+    async fn no_send(chat: &dyn Chat, event: &Message) {
+        assert_eq!(
+            chat.indicate_typing(event).await,
+            Ok(TypingOutcome::Unsupported)
+        );
+        assert_eq!(
+            chat.respond(event, &"*x* ".repeat(4_100)).await,
+            Err(Error::TextLimit)
+        );
+    }
+    no_send(&slack_a, &s1).await;
+    no_send(&whatsapp, &w1).await;
     for (binding, event) in [(&a, &s1), (&w, &w1), (&b, &s2)] {
         assert_eq!(handler.accept(binding, event), Some("pong"));
         assert_eq!(handler.accept(binding, event), None);

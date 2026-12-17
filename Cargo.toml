@@ -10,14 +10,17 @@ readme = "README.md"
 
 [features]
 default = []
-mattermost = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
-matrix = ["dep:reqwest", "dep:serde_json", "dep:uuid"]
-whatsapp = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
-discord = ["dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
-telegram = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
-slack = ["dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
+formatting = ["dep:pulldown-cmark", "dep:url"]
+mattermost = ["formatting", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+matrix = ["formatting", "dep:reqwest", "dep:serde_json", "dep:uuid"]
+whatsapp = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
+discord = ["formatting", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+telegram = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
+slack = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"], optional = true }
