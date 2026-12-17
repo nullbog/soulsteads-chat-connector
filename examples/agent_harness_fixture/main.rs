@@ -1,6 +1,7 @@
 //! Offline, deliberately limited ACP v1 agent for host and connector QA.
 #![forbid(unsafe_code)]
 
+#[path = "client_tools.rs"]
 mod client_tools;
 use client_tools::{ClientFlow, Operation};
 use serde_json::{Value, json};
@@ -236,7 +237,7 @@ impl Agent {
                             tool(sid, &tool_id, "in_progress"),
                             json!({
                                 "jsonrpc":"2.0","id":request,"method":"session/request_permission",
-                                "params":{"sessionId":sid,"toolCall":{"toolCallId":tool_id,"title":"Fixture tool","kind":"execute"},
+                                "params":{"sessionId":sid,"toolCall":{"toolCallId":tool_id,"title":"Fixture tool","kind":"execute","rawInput":{"command":"printf fixture-only"}},
                                 "options":[{"optionId":"fixture-allow","name":"Allow once","kind":"allow_once"},
                                            {"optionId":"fixture-deny","name":"Deny once","kind":"reject_once"}]}
                             }),
@@ -523,6 +524,24 @@ fn run(input: impl BufRead, mut output: impl Write, pace: Duration) -> io::Resul
             return Ok(());
         }
     }
+}
+
+/// Drive the same fixture state machine from the development-only WebChat
+/// bench, with no process launches or client-side operations in the bench.
+#[allow(dead_code)]
+pub(crate) fn fixture_frames(scenario: &str) -> Vec<Value> {
+    let mut agent = Agent::default();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/fixture-web","mcpServers":[]}}),
+    ] {
+        agent.handle(request);
+    }
+    agent.handle(
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{
+            "sessionId":"fixture-1","prompt":[{"type":"text","text":scenario}]
+        }}),
+    )
 }
 
 fn main() -> io::Result<()> {
