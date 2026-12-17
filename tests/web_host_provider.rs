@@ -94,3 +94,43 @@ async fn host_owns_admission_and_provider_preserves_the_selected_chat() {
     assert!(main.retained_attachment(attachment_id).unwrap().is_none());
     assert!(different.snapshot_after(0).unwrap().messages.is_empty());
 }
+
+#[tokio::test]
+async fn host_command_picker_and_dispatch_share_the_registered_names_and_permissions() {
+    use soulsteads_chat::commands::{CommandCatalog, CommandSpec, ParsedCommand};
+
+    let commands = [CommandSpec {
+        name: "reasoning",
+        description: "Choose a reasoning effort",
+    }];
+    let catalog = CommandCatalog::new(&commands).unwrap();
+    assert_eq!(catalog.entries()[0].name, "reasoning");
+    let rules = [AccessRule {
+        provider: Provider::Web,
+        conversation: "room",
+        context: ContextScope::Thread("job"),
+        sender: SenderScope::Exact("owner"),
+        interaction: Interaction::Command,
+    }];
+    let policy = AccessPolicy::new(&rules);
+    let (room, mut main) = WebChat::new("room").unwrap();
+    let (thread, mut inbox) = WebChat::for_thread("room", "job").unwrap();
+    room.submit("owner", "/reasoning high").unwrap();
+    thread.submit("guest", "/reasoning high").unwrap();
+    thread.submit("owner", "/unregistered high").unwrap();
+    thread.submit("owner", "/reasoning high").unwrap();
+    let mut executed = Vec::new();
+    for inbound in [
+        main.recv().await.unwrap(),
+        inbox.recv().await.unwrap(),
+        inbox.recv().await.unwrap(),
+        inbox.recv().await.unwrap(),
+    ] {
+        if let ParsedCommand::Matched(call) = catalog.parse(inbound.text(), None)
+            && policy.allows(&inbound, Interaction::Command)
+        {
+            executed.push((call.command.name, call.arguments.to_owned()));
+        }
+    }
+    assert_eq!(executed, [("reasoning", "high".to_owned())]);
+}

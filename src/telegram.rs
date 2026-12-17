@@ -4,8 +4,10 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod commands;
 mod deferred;
 mod media;
+pub use commands::TelegramCommandScope;
 pub(crate) use media::TelegramAttachment;
 
 pub struct Telegram {

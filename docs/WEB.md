@@ -57,3 +57,21 @@ python tests/web_browser.py target/debug/examples/web_provider_fixture
 Set `CHROMIUM_EXECUTABLE` if using an existing browser binary. The fixture
 uses synthetic agent events and does not run shell commands or contact a
 model. Do not expose it through a proxy or port forward.
+
+## Agent Messaging integration seam
+
+Keep the existing authenticated Workspace routes, session/agent selection,
+and SQLite turn history in Agent Messaging. In its Workspace turn handler,
+map the authorized conversation ID to the provider instance, then admit the
+message and feed the worker's text chunks, tool events, and final result
+through Chat's turn API. Its existing Workspace sink can translate the
+provider's ephemeral projection into the UI's live activity model. The
+durable turn result remains the Workspace worker's responsibility.
+
+Do not replace Workspace endpoints with the fixture or expose provider IDs
+as authentication credentials. Do not let a provider queue acknowledge a
+turn that Workspace failed to persist. Keep the browser-facing routes and
+approval/cancellation handlers in the host. The separate-app test
+`tests/web_host_provider.rs` verifies the library boundary; it does not
+claim that the public Messaging workspace already consumes this private
+crate.

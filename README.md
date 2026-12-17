@@ -39,7 +39,8 @@ and typing. The connector translates Markdown for the app that will display it.
 [Feed it an agent turn](docs/TURNS.md) to group and update tool activity.
 Use [the attachment API](docs/ATTACHMENTS.md) to receive files and send artifacts.
 [Room and interaction rules](docs/ACCESS.md) keep main chats, threads,
-and privileged operations separate.
+and privileged operations separate. [Register slash commands](docs/COMMANDS.md)
+for the host web composer or Telegram menu.
 
 Each provider yields a shared `Message` and implements `Reply`. The original
 destination is attached to the message, so a reply cannot be redirected using
