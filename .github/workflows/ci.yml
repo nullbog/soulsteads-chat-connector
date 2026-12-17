@@ -37,4 +37,5 @@ jobs:
       - run: cargo check --locked --no-default-features
       - run: cargo test --locked --no-default-features --features telegram
       - run: cargo test --locked --no-default-features --features slack
+      - run: cargo test --locked --no-default-features --features discord
       - run: cargo package --locked --all-features
