@@ -14,3 +14,7 @@ h1, header p { margin: 0; }
 label { display: block; font-weight: 600; }
 textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; margin-bottom: .5rem; }
 button { padding: .45rem .9rem; font: inherit; }
+#file { box-sizing: border-box; max-width: 100%; display: block; margin: .25rem 0 .55rem; }
+#remove-file { margin-right: .4rem; }
+.attachment { display: inline-block; margin-top: .35rem; overflow-wrap: anywhere; }
+small { font-weight: normal; }

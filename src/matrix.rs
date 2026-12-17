@@ -1,5 +1,7 @@
-//! Text in explicitly selected, already-joined unencrypted Matrix rooms.
+//! Messages and attachments in explicitly selected, already-joined unencrypted Matrix rooms.
+mod attachments;
 use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+pub(crate) use attachments::MatrixAttachment;
 use reqwest::{Url, header::HeaderValue};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -169,15 +171,18 @@ impl Matrix {
     }
 
     fn message(&self, room: &str, event: &Value) -> Option<Message> {
-        if event["type"] != "m.room.message"
-            || event["content"]["msgtype"] != "m.text"
-            || !event["unsigned"]["redacted_because"].is_null()
-        {
+        if event["type"] != "m.room.message" || !event["unsigned"]["redacted_because"].is_null() {
             return None;
         }
         let sender = id(&event["sender"], '@')?;
         let event_id = id(&event["event_id"], '$')?;
-        let body = event["content"]["body"].as_str()?;
+        let content = &event["content"];
+        let body = content["body"].as_str()?;
+        let attachment = match content["msgtype"].as_str() {
+            Some("m.text") => None,
+            Some("m.image" | "m.file") => Some(MatrixAttachment::parse(content)?),
+            _ => return None,
+        };
         let relation = &event["content"]["m.relates_to"];
         let thread = match relation["rel_type"].as_str() {
             Some("m.thread") => Some(id(&relation["event_id"], '$')?.to_owned()),
@@ -189,7 +194,17 @@ impl Matrix {
         } else {
             body
         };
-        if sender == self.user_id || body.trim().is_empty() || body.len() > MAX_TEXT {
+        let body = if attachment.is_some()
+            && (content["filename"].is_null() || content["filename"].as_str() == Some(body))
+        {
+            ""
+        } else {
+            body
+        };
+        if sender == self.user_id
+            || (attachment.is_none() && body.trim().is_empty())
+            || body.len() > MAX_TEXT
+        {
             return None;
         }
         Some(Message {
@@ -204,6 +219,7 @@ impl Matrix {
                 room: room.into(),
                 event: event_id.into(),
                 thread,
+                attachment,
             }),
         })
     }
@@ -351,6 +367,7 @@ impl Matrix {
                 room,
                 event,
                 thread,
+                ..
             } if Arc::ptr_eq(connector, &self.connector) => (room, event, thread),
             _ => return Err(Error::WrongDestination),
         };

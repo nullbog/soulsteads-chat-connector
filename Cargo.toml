@@ -10,13 +10,13 @@ readme = "README.md"
 
 [features]
 default = []
-web = ["formatting", "dep:axum", "dep:serde", "dep:tokio"]
+web = ["formatting", "dep:axum", "axum/multipart", "dep:serde", "dep:tokio"]
 formatting = ["dep:pulldown-cmark", "dep:url"]
 mattermost = ["formatting", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 matrix = ["formatting", "dep:reqwest", "dep:serde_json", "dep:uuid"]
-whatsapp = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
-discord = ["formatting", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
-telegram = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
+whatsapp = ["formatting", "dep:reqwest", "reqwest/multipart", "dep:serde_json", "dep:hmac", "dep:sha2"]
+discord = ["formatting", "dep:reqwest", "reqwest/multipart", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+telegram = ["formatting", "dep:reqwest", "reqwest/multipart", "dep:serde_json", "dep:hmac", "dep:sha2"]
 slack = ["formatting", "dep:reqwest", "dep:serde_json", "dep:hmac", "dep:sha2"]
 
 [dependencies]

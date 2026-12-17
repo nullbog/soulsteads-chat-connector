@@ -34,7 +34,8 @@ updates the browser reply in place. The final event settles that same row,
 without a duplicate message. Typing expires automatically and
 clears on a new reply. Stores, access rules, retry/deduplication policy, agent
 scheduling, permission prompts, and restart recovery belong to the app.
-The demo uses local in-memory state and does not support attachments.
+The demo keeps [file attachments](ATTACHMENTS.md) in memory. Images and regular
+files are downloadable in the conversation, up to 2 MiB per file.
 
 Browser UI uses text for ordinary messages and a narrow HTML allowlist for the
 common renderer. Don't inject fallback or inbound text as HTML in your own app.

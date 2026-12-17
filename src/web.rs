@@ -4,8 +4,8 @@ mod loopback;
 
 use crate::format::{FormattedText, Syntax};
 use crate::{
-    Destination, Error, Message, PostedReply, Provider, Receipt, Reply, Typing, TypingOutcome,
-    check_text,
+    Attachment, AttachmentChat, AttachmentFuture, AttachmentInfo, Destination, Error, Message,
+    PostedReply, Provider, Receipt, Reply, Typing, TypingOutcome, check_text,
 };
 use serde::Serialize;
 use std::{
@@ -19,6 +19,7 @@ const INPUT_LIMIT: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
 const HTML_LIMIT: usize = 48 * 1024;
 const RETAINED: usize = 64;
+const RETAINED_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const INBOX_LIMIT: usize = 32;
 const TYPING_DURATION: Duration = Duration::from_secs(5);
 const MAX_BROWSER_ID: u64 = (1 << 53) - 1;
@@ -40,12 +41,14 @@ struct State {
     sequence: u64,
     transcript: VecDeque<Row>,
     evicted_through: u64,
+    attachment_bytes: usize,
     typing_until: Option<Instant>,
 }
 
 struct Row {
     changed_at: u64,
     value: WebMessage,
+    attachment: Option<Attachment>,
 }
 
 impl State {
@@ -56,16 +59,26 @@ impl State {
             .ok_or(Error::Transport)
     }
 
-    fn append(&mut self, message: WebMessage) {
+    fn append(&mut self, message: WebMessage, attachment: Option<Attachment>) {
         self.sequence = message.id;
-        if self.transcript.len() == RETAINED
-            && let Some(evicted) = self.transcript.pop_front()
+        let new_bytes = attachment.as_ref().map_or(0, |value| value.bytes().len());
+        while self.transcript.len() >= RETAINED
+            || self.attachment_bytes + new_bytes > RETAINED_ATTACHMENT_BYTES
         {
-            self.evicted_through = self.evicted_through.max(evicted.changed_at);
+            let Some(evicted) = self.transcript.pop_front() else {
+                break;
+            };
+            self.attachment_bytes -= evicted
+                .attachment
+                .as_ref()
+                .map_or(0, |file| file.bytes().len());
+            self.evicted_through = self.evicted_through.max(message.id);
         }
+        self.attachment_bytes += new_bytes;
         self.transcript.push_back(Row {
             changed_at: message.id,
             value: message,
+            attachment,
         });
     }
 }
@@ -80,6 +93,8 @@ pub struct WebMessage {
     pub formatted_html: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentInfo>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -128,10 +143,34 @@ impl WebChat {
     /// authenticates and admits the sender. Never use a browser field to decide
     /// who a user is or which instance they can read.
     pub fn submit(&self, sender_id: &str, text: &str) -> Result<String, Error> {
+        self.submit_inner(sender_id, text, None)
+    }
+
+    /// Submit a single file, with an optional text caption. Apply the same
+    /// authentication and admission checks as for [Self::submit].
+    pub fn submit_with_attachment(
+        &self,
+        sender_id: &str,
+        text: &str,
+        attachment: Attachment,
+    ) -> Result<String, Error> {
+        self.submit_inner(sender_id, text, Some(attachment))
+    }
+
+    fn submit_inner(
+        &self,
+        sender_id: &str,
+        text: &str,
+        attachment: Option<Attachment>,
+    ) -> Result<String, Error> {
         if !valid_identifier(sender_id) {
             return Err(Error::Authentication);
         }
-        check_text(text, INPUT_LIMIT)?;
+        if attachment.is_none() || !text.trim().is_empty() {
+            check_text(text, INPUT_LIMIT)?;
+        } else if text.len() > INPUT_LIMIT {
+            return Err(Error::TextLimit);
+        }
         let mut state = self.state()?;
         let id = state.next()?;
         let event_id = id.to_string();
@@ -145,6 +184,7 @@ impl WebChat {
             text: text.clone(),
             destination: Box::new(Destination::Web {
                 session: self.inner.binding.clone(),
+                attachment: attachment.clone(),
             }),
         };
         self.inner
@@ -156,13 +196,17 @@ impl WebChat {
             })?;
         // Keep the user row before any corresponding outbound reply, even if
         // the receiving task acquires its event immediately.
-        state.append(WebMessage {
-            id,
-            role: Role::User,
-            text,
-            formatted_html: None,
-            in_reply_to: None,
-        });
+        state.append(
+            WebMessage {
+                id,
+                role: Role::User,
+                text,
+                formatted_html: None,
+                in_reply_to: None,
+                attachment: attachment.as_ref().map(Attachment::info),
+            },
+            attachment,
+        );
         Ok(event_id)
     }
 
@@ -188,6 +232,17 @@ impl WebChat {
         })
     }
 
+    /// Read a retained file in this instance after the host has authorized
+    /// this reader for the conversation. A row ID is not an access token.
+    pub fn retained_attachment(&self, row_id: u64) -> Result<Option<Attachment>, Error> {
+        Ok(self
+            .state()?
+            .transcript
+            .iter()
+            .find(|row| row.value.id == row_id)
+            .and_then(|row| row.attachment.clone()))
+    }
+
     fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
         self.inner.state.lock().map_err(|_| Error::Transport)
     }
@@ -195,7 +250,7 @@ impl WebChat {
     fn require_origin(&self, event: &Message) -> Result<(), Error> {
         if matches!(
             event.destination.as_ref(),
-            Destination::Web { session } if Arc::ptr_eq(session, &self.inner.binding)
+            Destination::Web { session, .. } if Arc::ptr_eq(session, &self.inner.binding)
         ) {
             Ok(())
         } else {
@@ -208,21 +263,30 @@ impl WebChat {
         to: &Message,
         plain: &str,
         formatted_html: Option<&str>,
+        attachment: Option<Attachment>,
     ) -> Result<Receipt, Error> {
         self.require_origin(to)?;
-        check_text(plain, OUTPUT_LIMIT)?;
+        if attachment.is_none() || !plain.trim().is_empty() {
+            check_text(plain, OUTPUT_LIMIT)?;
+        } else if plain.len() > OUTPUT_LIMIT {
+            return Err(Error::TextLimit);
+        }
         if let Some(html) = formatted_html {
             check_text(html, HTML_LIMIT)?;
         }
         let mut state = self.state()?;
         let id = state.next()?;
-        state.append(WebMessage {
-            id,
-            role: Role::Assistant,
-            text: plain.to_owned(),
-            formatted_html: formatted_html.map(str::to_owned),
-            in_reply_to: Some(to.event_id().to_owned()),
-        });
+        state.append(
+            WebMessage {
+                id,
+                role: Role::Assistant,
+                text: plain.to_owned(),
+                formatted_html: formatted_html.map(str::to_owned),
+                in_reply_to: Some(to.event_id().to_owned()),
+                attachment: attachment.as_ref().map(Attachment::info),
+            },
+            attachment,
+        );
         state.typing_until = None;
         Ok(Receipt {
             message_id: id.to_string(),
@@ -236,7 +300,7 @@ fn valid_identifier(value: &str) -> bool {
 
 impl Reply for WebChat {
     async fn reply(&self, to: &Message, text: &str) -> Result<Receipt, Error> {
-        self.deliver(to, text, None)
+        self.deliver(to, text, None, None)
     }
 
     async fn reply_formatted(&self, to: &Message, text: &FormattedText) -> Result<Receipt, Error> {
@@ -246,7 +310,7 @@ impl Reply for WebChat {
         // The common renderer supplies the same conservative HTML subset as
         // Matrix; callers cannot construct arbitrary FormattedText values.
         let html = (text.syntax() == Syntax::MatrixHtml).then(|| text.body());
-        self.deliver(to, text.plain(), html)
+        self.deliver(to, text.plain(), html, None)
     }
 
     fn supports_edits(&self) -> bool {
@@ -289,6 +353,31 @@ impl Reply for WebChat {
         row.changed_at = sequence;
         state.sequence = sequence;
         Ok(())
+    }
+}
+
+impl AttachmentChat for WebChat {
+    fn receive_attachment<'a>(
+        &'a self,
+        message: &'a Message,
+    ) -> AttachmentFuture<'a, Option<Attachment>> {
+        Box::pin(async move {
+            self.require_origin(message)?;
+            match message.destination.as_ref() {
+                Destination::Web { attachment, .. } => Ok(attachment.clone()),
+                #[allow(unreachable_patterns)]
+                _ => Err(Error::WrongDestination),
+            }
+        })
+    }
+
+    fn reply_with_attachment<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a str,
+        attachment: &'a Attachment,
+    ) -> AttachmentFuture<'a, Receipt> {
+        Box::pin(async move { self.deliver(to, text, None, Some(attachment.clone())) })
     }
 }
 

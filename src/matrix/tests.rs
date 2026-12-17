@@ -389,3 +389,75 @@ async fn native_edit_replaces_only_the_app_event_and_preserves_its_thread() {
     assert!(next(&calls).request.contains("/state "));
     assert!(calls.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn native_file_reply_keeps_thread_and_download_stays_on_homeserver() {
+    use crate::{Attachment, AttachmentChat};
+    let mut file = event("$attachment", "picture.png");
+    file["content"]["msgtype"] = json!("m.image");
+    file["content"]["url"] = json!("mxc://remote.example/picture_media");
+    file["content"]["m.relates_to"] =
+        json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$prior"}});
+    let (base, calls) = server(vec![
+        ok(json!({"user_id":"@bot:localhost"})),
+        ok(json!([])),
+        (200, "", "fixture-png-bytes".into()),
+        ok(json!([])),
+        ok(json!({"content_uri":"mxc://localhost/file_media"})),
+        ok(json!([])),
+        ok(json!({"event_id":"$file-reply"})),
+    ]);
+    let connector = Matrix::connect(&base, "mock-secret", [ROOM.into()])
+        .await
+        .unwrap();
+    let message = connector.message(ROOM, &file).unwrap();
+    assert_eq!(message.text(), "");
+    assert_eq!(message.thread_id(), Some("$root"));
+    let attachment = connector
+        .receive_attachment(&message)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attachment.filename(), "picture.png");
+    assert_eq!(attachment.bytes(), b"fixture-png-bytes");
+
+    // The common fixture decoder expects JSON for request bodies; the
+    // attachment itself is an ordinary binary attachment carrying JSON.
+    let artifact = Attachment::new("artifact.json", b"{\"ok\":true}".to_vec()).unwrap();
+    assert_eq!(
+        connector
+            .reply_with_attachment(&message, "Summary", &artifact)
+            .await
+            .unwrap()
+            .message_id,
+        "$file-reply"
+    );
+    let _ = next(&calls); // whoami
+    let _ = next(&calls); // state before download
+    assert!(
+        next(&calls)
+            .request
+            .starts_with("GET /_matrix/client/v1/media/download/remote.example/picture_media ")
+    );
+    let _ = next(&calls); // state before upload
+    let upload = next(&calls);
+    assert!(
+        upload
+            .request
+            .starts_with("POST /_matrix/media/v3/upload?filename=artifact.json ")
+    );
+    assert_eq!(upload.body, json!({"ok":true}));
+    let _ = next(&calls); // state before send
+    let send = next(&calls);
+    assert_eq!(send.body["msgtype"], "m.file");
+    assert_eq!(send.body["filename"], "artifact.json");
+    assert_eq!(send.body["body"], "Summary");
+    assert_eq!(send.body["url"], "mxc://localhost/file_media");
+    assert_eq!(
+        send.body["m.relates_to"],
+        json!({
+            "rel_type":"m.thread", "event_id":"$root", "is_falling_back":false,
+            "m.in_reply_to":{"event_id":"$attachment"}
+        })
+    );
+}

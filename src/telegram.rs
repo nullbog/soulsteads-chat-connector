@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod deferred;
+mod media;
+pub(crate) use media::TelegramAttachment;
 
 pub struct Telegram {
     client: Client,
@@ -84,14 +86,24 @@ impl Telegram {
     }
 
     fn message(&self, update_id: i64, message: &Value) -> Result<Option<Message>, Error> {
-        let Some(text) = message["text"].as_str().filter(|s| !s.trim().is_empty()) else {
-            return Ok(None);
-        };
         if message["from"]["is_bot"] != false
             || !message["sender_chat"].is_null()
             || !message["direct_messages_topic"].is_null()
             || message["is_automatic_forward"] == true
         {
+            return Ok(None);
+        }
+        let attachment = TelegramAttachment::from_message(message);
+        let text = message["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                attachment
+                    .as_ref()
+                    .and_then(|_| message["caption"].as_str())
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() && attachment.is_none() {
             return Ok(None);
         }
         let chat = message["chat"]["id"]
@@ -128,6 +140,7 @@ impl Telegram {
                 chat,
                 message: msg,
                 topic,
+                attachment,
             }),
         }))
     }
@@ -226,6 +239,7 @@ impl Telegram {
                 chat,
                 message,
                 topic,
+                ..
             } if bot == &self.bot_id => Ok((*chat, *message, *topic)),
             _ => Err(Error::WrongDestination),
         }

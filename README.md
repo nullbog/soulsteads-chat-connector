@@ -5,7 +5,7 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](Cargo.toml)
 
 Connect your agent or app to chat platforms with one Rust interface. Receive
-a text message, decide whether to answer it, and reply in the original
+text, images, and files, decide whether to answer, and reply in the original
 conversation. No agent runtime or other Soulsteads service is required.
 
 | Chat app | Receive | Reply | Setup |
@@ -37,6 +37,7 @@ equivalent steps for each platform.
 Use [one shared API](docs/CONNECT-AN-APP.md) for agent replies, tool activity,
 and typing. The connector translates Markdown for the app that will display it.
 [Feed it an agent turn](docs/TURNS.md) to group and update tool activity.
+Use [the attachment API](docs/ATTACHMENTS.md) to receive files and send artifacts.
 
 Each provider yields a shared `Message` and implements `Reply`. The original
 destination is attached to the message, so a reply cannot be redirected using

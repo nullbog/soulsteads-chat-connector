@@ -1,5 +1,8 @@
 //! Slack Events API verification and Web API replies.
-use crate::{Destination, Error, Message, Provider, Receipt, Reply, check_text, http};
+use crate::{
+    Attachment, AttachmentChat, AttachmentFuture, AttachmentInfo, Destination, Error,
+    MAX_ATTACHMENT_BYTES, Message, Provider, Receipt, Reply, check_text, http,
+};
 use hmac::{Hmac, Mac};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -120,15 +123,19 @@ impl Slack {
         }
         let event = &payload["event"];
         if event["type"] != "message"
-            || !event["subtype"].is_null()
+            || (!event["subtype"].is_null() && event["subtype"] != "file_share")
             || !event["bot_id"].is_null()
             || !event["app_id"].is_null()
         {
             return Ok(Ingress::Ignored);
         }
-        let Some(text) = event["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+        let text = event["text"].as_str().unwrap_or_default();
+        let attachment = event["files"]
+            .as_array()
+            .and_then(|files| files.iter().find_map(SlackAttachment::from_event));
+        if text.trim().is_empty() && attachment.is_none() {
             return Ok(Ingress::Ignored);
-        };
+        }
         let event_id = required_id(&payload["event_id"])?;
         let actor = required_id(&event["user"])?;
         let channel = required_id(&event["channel"])?;
@@ -148,8 +155,182 @@ impl Slack {
                 app: self.app.clone(),
                 channel: channel.into(),
                 root: root.into(),
+                attachment,
             }),
         }))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SlackAttachment {
+    name: String,
+    size: usize,
+    download: reqwest::Url,
+}
+
+impl std::fmt::Debug for SlackAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackAttachment")
+            .field("info", &self.info())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlackAttachment {
+    pub(crate) fn info(&self) -> AttachmentInfo {
+        AttachmentInfo {
+            filename: self.name.clone(),
+            size: self.size,
+        }
+    }
+
+    fn from_event(file: &Value) -> Option<Self> {
+        if file["is_external"] == true || file["mode"].as_str().is_some_and(|mode| mode != "hosted")
+        {
+            return None;
+        }
+        let name = file["name"]
+            .as_str()
+            .filter(|name| crate::attachment::valid_filename(name))?;
+        let download = file["url_private_download"]
+            .as_str()
+            .or_else(|| file["url_private"].as_str())
+            .and_then(|url| file_endpoint(url, "/files-pri/"))?;
+        let size = file["size"]
+            .as_u64()
+            .map(|size| usize::try_from(size).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        Some(Self {
+            name: name.into(),
+            size,
+            download,
+        })
+    }
+}
+
+fn file_endpoint(value: &str, path_prefix: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some("files.slack.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.path().starts_with(path_prefix))
+    .then_some(url)
+}
+
+impl AttachmentChat for Slack {
+    fn receive_attachment<'a>(
+        &'a self,
+        message: &'a Message,
+    ) -> AttachmentFuture<'a, Option<Attachment>> {
+        Box::pin(async move {
+            self.reply_destination(message)?;
+            let Destination::Slack {
+                attachment: Some(file),
+                ..
+            } = message.destination.as_ref()
+            else {
+                return Ok(None);
+            };
+            if file.size > MAX_ATTACHMENT_BYTES {
+                return Err(Error::AttachmentLimit);
+            }
+            let mut response = http::checked(
+                self.client
+                    .get(self.file_request_url(&file.download)?)
+                    .bearer_auth(&self.token),
+            )
+            .await?;
+            if response
+                .content_length()
+                .is_some_and(|size| size > MAX_ATTACHMENT_BYTES as u64)
+            {
+                return Err(Error::AttachmentLimit);
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+                if chunk.len() > MAX_ATTACHMENT_BYTES - bytes.len() {
+                    return Err(Error::AttachmentLimit);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Some(Attachment::new(file.name.clone(), bytes)?))
+        })
+    }
+
+    fn reply_with_attachment<'a>(
+        &'a self,
+        to: &'a Message,
+        text: &'a str,
+        attachment: &'a Attachment,
+    ) -> AttachmentFuture<'a, Receipt> {
+        Box::pin(async move {
+            let (channel, root) = self.reply_destination(to)?;
+            let caption = text.trim();
+            if !caption.is_empty() {
+                check_text(caption, 3000)?;
+            }
+            let ticket = http::json(
+                self.client
+                    .post(format!("{}/api/files.getUploadURLExternal", self.origin))
+                    .bearer_auth(&self.token)
+                    .form(&[
+                        ("filename", attachment.filename().to_owned()),
+                        ("length", attachment.bytes().len().to_string()),
+                    ]),
+            )
+            .await?;
+            let file_id = required_id(&ticket["file_id"])?;
+            let target = ticket["upload_url"]
+                .as_str()
+                .and_then(|url| file_endpoint(url, "/upload/v1/"))
+                .ok_or(Error::Payload)?;
+            // The upload URL already authorizes the raw bytes. Never send the bot
+            // token to the file upload endpoint, or follow a redirect there.
+            let response = http::checked(
+                self.client
+                    .post(self.file_request_url(&target)?)
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(attachment.bytes().to_vec()),
+            )
+            .await?;
+            if response.status() != reqwest::StatusCode::OK {
+                return Err(Error::Payload);
+            }
+
+            let mut completion = json!({
+                "files": [{"id": file_id, "title": attachment.filename()}],
+                "channel_id": channel,
+                "thread_ts": root,
+            });
+            if !caption.is_empty() {
+                // A plain-text Block Kit section avoids interpreting agent text
+                // as mentions or formatting. The API takes blocks as a JSON string.
+                completion["blocks"] = json!([{
+                    "type": "section",
+                    "text": {"type": "plain_text", "text": caption}
+                }])
+                .to_string()
+                .into();
+            }
+            let result = http::json(
+                self.client
+                    .post(format!("{}/api/files.completeUploadExternal", self.origin))
+                    .bearer_auth(&self.token)
+                    .json(&completion),
+            )
+            .await?;
+            if result["files"].get(0).and_then(|file| file["id"].as_str()) != Some(file_id) {
+                return Err(Error::Payload);
+            }
+            // Slack confirms a file ID rather than a message timestamp. This
+            // receipt is an upload confirmation, not an editable chat reply.
+            Ok(Receipt {
+                message_id: file_id.into(),
+            })
+        })
     }
 }
 
@@ -273,9 +454,21 @@ impl Slack {
                 app,
                 channel,
                 root,
+                ..
             } if team == &self.workspace && app == &self.app => Ok((channel, root)),
             _ => Err(Error::WrongDestination),
         }
+    }
+
+    fn file_request_url(&self, target: &reqwest::Url) -> Result<reqwest::Url, Error> {
+        #[cfg(test)]
+        if self.origin.starts_with("http://127.0.0.1:") {
+            let mut url = reqwest::Url::parse(&self.origin).map_err(|_| Error::Configuration)?;
+            url.set_path(target.path());
+            url.set_query(target.query());
+            return Ok(url);
+        }
+        Ok(target.clone())
     }
 
     async fn send_reply(&self, to: &Message, text: &str, mrkdwn: bool) -> Result<Receipt, Error> {
@@ -335,6 +528,122 @@ mod tests {
     fn event(bot: &Slack, payload: Value) -> Result<Ingress, Error> {
         let bytes = serde_json::to_vec(&payload).unwrap();
         bot.event_at("1531420618", &signature(&bytes), &bytes, TIME)
+    }
+
+    #[tokio::test]
+    async fn hosted_image_and_regular_file_roundtrip_in_original_thread() {
+        use axum::{
+            Router,
+            body::Bytes,
+            http::{HeaderMap, Uri},
+            response::IntoResponse,
+        };
+        let mut bot = Slack::new("xoxb-test", "test-signing-key", "T10", "A20").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        bot.origin = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let path = uri.path();
+                let response = match path {
+                    "/files-pri/a/image.png" => (200, b"\x89PNG\r\n\x1a\nimage".to_vec()),
+                    "/files-pri/a/notes.txt" => (200, b"hello world".to_vec()),
+                    "/api/files.getUploadURLExternal" => (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "ok": true, "upload_url": "https://files.slack.com/upload/v1/abcd",
+                            "file_id": "F40"
+                        }))
+                        .unwrap(),
+                    ),
+                    "/upload/v1/abcd" => (200, b"OK".to_vec()),
+                    "/api/files.completeUploadExternal" => (
+                        200,
+                        serde_json::to_vec(&json!({
+                            "ok":true,"files":[{"id":"F40"}]
+                        }))
+                        .unwrap(),
+                    ),
+                    _ => (404, Vec::new()),
+                };
+                tx.send((path.to_owned(), headers, body)).unwrap();
+                (
+                    axum::http::StatusCode::from_u16(response.0).unwrap(),
+                    response.1,
+                )
+                    .into_response()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (index, (name, expected)) in [
+            ("image.png", b"\x89PNG\r\n\x1a\nimage".as_slice()),
+            ("notes.txt", b"hello world".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = fixture();
+            input["event"]["subtype"] = "file_share".into();
+            input["event"]["text"] = "".into();
+            input["event"]["files"] = json!([{
+                "name": name,
+                "size": expected.len(),
+                "mode": "hosted",
+                "url_private_download": format!("https://files.slack.com/files-pri/a/{name}"),
+            }]);
+            let Ingress::Message(incoming) = event(&bot, input).unwrap() else {
+                panic!("file-only Slack event was not admitted");
+            };
+            assert_eq!(incoming.text(), "");
+            assert_eq!(incoming.attachment().unwrap().filename, name);
+            let wrong = Slack::new("xoxb-other", "test-signing-key", "T11", "A20").unwrap();
+            assert!(matches!(
+                wrong.receive_attachment(&incoming).await,
+                Err(Error::WrongDestination)
+            ));
+            let attachment = bot.receive_attachment(&incoming).await.unwrap().unwrap();
+            assert_eq!(attachment.filename(), name);
+            assert_eq!(attachment.bytes(), expected);
+            let caption = if index == 0 { "Image <@U50>" } else { "" };
+            assert_eq!(
+                bot.reply_with_attachment(&incoming, caption, &attachment)
+                    .await
+                    .unwrap()
+                    .message_id,
+                "F40"
+            );
+            let (path, headers, _) = rx.recv().await.unwrap();
+            assert_eq!(path, format!("/files-pri/a/{name}"));
+            assert_eq!(headers["authorization"], "Bearer xoxb-test");
+            let (path, headers, body) = rx.recv().await.unwrap();
+            assert_eq!(path, "/api/files.getUploadURLExternal");
+            assert_eq!(headers["authorization"], "Bearer xoxb-test");
+            assert_eq!(headers["content-type"], "application/x-www-form-urlencoded");
+            let fields: std::collections::BTreeMap<_, _> =
+                url::form_urlencoded::parse(&body).into_owned().collect();
+            assert_eq!(fields["filename"], name);
+            assert_eq!(fields["length"], expected.len().to_string());
+            let (path, headers, payload) = rx.recv().await.unwrap();
+            assert_eq!(path, "/upload/v1/abcd");
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(payload.as_ref(), expected);
+            let (path, headers, body) = rx.recv().await.unwrap();
+            assert_eq!(path, "/api/files.completeUploadExternal");
+            assert_eq!(headers["authorization"], "Bearer xoxb-test");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["channel_id"], "C40");
+            assert_eq!(body["thread_ts"], "168000.0001");
+            assert_eq!(body["files"][0]["id"], "F40");
+            if index == 0 {
+                let blocks: Value = serde_json::from_str(body["blocks"].as_str().unwrap()).unwrap();
+                assert_eq!(blocks[0]["text"]["type"], "plain_text");
+                assert_eq!(blocks[0]["text"]["text"], caption);
+            } else {
+                assert!(body.get("blocks").is_none());
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]

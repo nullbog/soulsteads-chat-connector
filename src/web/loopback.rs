@@ -1,14 +1,15 @@
 use super::{Snapshot, WebChat};
-use crate::Error;
+use crate::{Attachment, Error, MAX_ATTACHMENT_BYTES};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Query, Request, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 
 #[derive(Clone)]
@@ -36,9 +37,16 @@ impl WebChat {
             .route("/", get(index))
             .route("/app.js", get(script))
             .route("/style.css", get(style))
-            .route("/api/messages", post(submit))
+            .route(
+                "/api/messages",
+                post(submit).layer(DefaultBodyLimit::max(25 * 1024)),
+            )
+            .route(
+                "/api/uploads",
+                post(upload).layer(DefaultBodyLimit::max(MAX_ATTACHMENT_BYTES + 25 * 1024)),
+            )
+            .route("/api/attachments/{row_id}", get(download))
             .route("/api/events", get(events))
-            .layer(DefaultBodyLimit::max(25 * 1024))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(guard, guard_request)))
     }
@@ -116,7 +124,84 @@ struct Accepted {
 }
 
 async fn submit(State(chat): State<WebChat>, Json(input): Json<Input>) -> Response {
-    match chat.submit("local-owner", &input.text) {
+    submit_result(chat.submit("local-owner", &input.text))
+}
+
+async fn upload(State(chat): State<WebChat>, multipart: Multipart) -> Response {
+    match tokio::time::timeout(std::time::Duration::from_secs(10), read_upload(multipart)).await {
+        Ok(Ok((text, file))) => {
+            submit_result(chat.submit_with_attachment("local-owner", &text, file))
+        }
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+async fn read_upload(mut multipart: Multipart) -> Result<(String, Attachment), StatusCode> {
+    let mut text = None;
+    let mut file = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| error.status())?
+    {
+        match field.name() {
+            Some("text") if text.is_none() && field.file_name().is_none() => {
+                let bytes = field.bytes().await.map_err(|error| error.status())?;
+                if bytes.len() > 4096 * 4 {
+                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                }
+                text =
+                    Some(String::from_utf8(bytes.to_vec()).map_err(|_| StatusCode::BAD_REQUEST)?);
+            }
+            Some("file") if file.is_none() => {
+                let filename = field.file_name().ok_or(StatusCode::BAD_REQUEST)?.to_owned();
+                let bytes = field.bytes().await.map_err(|error| error.status())?;
+                if bytes.len() > MAX_ATTACHMENT_BYTES {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                file = Some(
+                    Attachment::new(filename, bytes.to_vec())
+                        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+                );
+            }
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    Ok((
+        text.unwrap_or_default(),
+        file.ok_or(StatusCode::BAD_REQUEST)?,
+    ))
+}
+
+async fn download(State(chat): State<WebChat>, Path(row_id): Path<u64>) -> Response {
+    let file = match chat.retained_attachment(row_id) {
+        Ok(Some(file)) => file,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    // Always download as uninterpreted bytes. Encode the original label in
+    // RFC 5987 syntax rather than interpolating it into a quoted header.
+    let mut disposition = String::from("attachment; filename=\"download\"; filename*=UTF-8''");
+    for byte in file.filename().bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            disposition.push(char::from(byte));
+        } else {
+            let _ = write!(disposition, "%{byte:02X}");
+        }
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        file.bytes().to_vec(),
+    )
+        .into_response()
+}
+
+fn submit_result(result: Result<String, Error>) -> Response {
+    match result {
         Ok(message_id) => (StatusCode::ACCEPTED, Json(Accepted { message_id })).into_response(),
         Err(Error::TextLimit) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "Enter 1–4096 characters.").into_response()

@@ -2,7 +2,20 @@
 const transcript = document.getElementById("transcript");
 const composer = document.getElementById("composer");
 const field = document.getElementById("message");
-const button = composer.querySelector("button");
+const button = composer.querySelector('button[type="submit"]');
+const file = document.getElementById("file");
+const removeFile = document.getElementById("remove-file");
+const maxAttachmentBytes = 2 * 1024 * 1024;
+
+function updateFileControl() {
+  removeFile.hidden = !file.files.length;
+}
+file.addEventListener("change", updateFileControl);
+removeFile.addEventListener("click", () => {
+  file.value = "";
+  updateFileControl();
+  file.focus();
+});
 const typing = document.getElementById("typing");
 const status = document.getElementById("status");
 const gap = document.getElementById("gap");
@@ -56,6 +69,14 @@ function upsert(row) {
     body.textContent = row.text;
   }
   article.replaceChildren(role, body);
+  if (row.attachment && Number.isSafeInteger(row.id) && row.id > 0) {
+    const link = document.createElement("a");
+    link.className = "attachment";
+    link.href = "/api/attachments/" + row.id;
+    link.download = row.attachment.filename;
+    link.textContent = row.attachment.filename + " (" + row.attachment.size + " bytes)";
+    article.append(link);
+  }
 }
 
 async function refresh() {
@@ -95,22 +116,51 @@ async function refresh() {
 
 composer.addEventListener("submit", async event => {
   event.preventDefault();
-  if (button.disabled || !field.value.trim()) return;
-  button.disabled = true;
+  if (button.disabled) return;
+  const selected = file.files[0];
   const entered = field.value;
   delete status.dataset.kind;
   status.textContent = "";
+  if (!entered.trim() && !selected) {
+    status.textContent = "Enter a message or attach a file.";
+    return;
+  }
+  if (selected && selected.size > maxAttachmentBytes) {
+    status.textContent = "Choose a file up to 2 MiB.";
+    return;
+  }
+  let url = "/api/messages";
+  let headers = {"Content-Type": "application/json"};
+  let body = JSON.stringify({text: entered});
+  if (selected) {
+    url = "/api/uploads";
+    headers = {};
+    body = new FormData();
+    body.append("text", entered);
+    body.append("file", selected);
+  }
+  button.disabled = true;
   try {
-    const response = await fetch("/api/messages", {
+    const response = await fetch(url, {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({text: entered}),
+      headers,
+      body,
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) {
-      status.textContent = response.status === 503 ? "Chat is busy. Your message was not queued." : "The message was rejected.";
+      if (response.status === 503) {
+        status.textContent = "Chat is busy. Your message was not queued.";
+      } else if (response.status === 413) {
+        status.textContent = "Choose a file up to 2 MiB.";
+      } else {
+        status.textContent = "The message was rejected.";
+      }
     } else {
       if (field.value === entered) field.value = "";
+      if (selected && file.files[0] === selected) {
+        file.value = "";
+        updateFileControl();
+      }
       await refresh();
     }
   } catch {
