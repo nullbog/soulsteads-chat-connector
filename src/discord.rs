@@ -159,9 +159,9 @@ impl Reply for Discord {
             _ => return Err(Error::WrongDestination),
         };
         check_text(text, 2000)?;
-        let authorization = reqwest::header::HeaderValue::from_str(&format!("Bot {}", self.token))
-            .map_err(|_| Error::Configuration)?;
-        let mut authorization = authorization;
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Bot {}", self.token))
+                .map_err(|_| Error::Configuration)?;
         authorization.set_sensitive(true);
         let result = http::body_json(
             self.client
@@ -312,6 +312,11 @@ async fn drive(
                     }
                     1 => {
                         transmit(&mut socket, json!({"op":1,"d":sequence})).await?;
+                        if !waiting_for_ack {
+                            // Give an off-cycle heartbeat a full ACK window.
+                            // Don't extend a window already waiting on an ACK.
+                            heartbeats.reset();
+                        }
                         waiting_for_ack = true;
                     }
                     7 | 9 => return Err(Error::GatewayClosed(None)),
