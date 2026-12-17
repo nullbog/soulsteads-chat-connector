@@ -1,6 +1,8 @@
 //! Offline, deliberately limited ACP v1 agent for host and connector QA.
 #![forbid(unsafe_code)]
 
+mod client_tools;
+use client_tools::{ClientFlow, Operation};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -15,6 +17,9 @@ const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4n
 #[derive(Default)]
 struct Agent {
     initialized: bool,
+    client_tools: Value,
+    client_workdir: Option<String>,
+    replay_cwd: Option<String>,
     next_session: u32,
     next_request: u64,
     next_tool: u64,
@@ -31,6 +36,7 @@ struct Session {
 }
 
 enum Pending {
+    Client(ClientFlow),
     Wait {
         prompt: Value,
     },
@@ -45,6 +51,7 @@ impl Pending {
     fn into_prompt_id(self) -> Value {
         match self {
             Self::Wait { prompt } | Self::Permission { prompt, .. } => prompt,
+            Self::Client(flow) => flow.prompt,
         }
     }
 }
@@ -57,13 +64,23 @@ impl Agent {
         let id = packet.get("id").cloned();
         let params = &packet["params"];
         let Some(method) = packet["method"].as_str() else {
-            return self.permission_result(&packet);
+            return self.client_result(&packet);
         };
         if method == "session/cancel" {
             if let Some(sid) = params["sessionId"].as_str()
                 && let Some(session) = self.sessions.get_mut(sid)
                 && let Some(pending) = session.pending.take()
             {
+                if let Pending::Client(mut flow) = pending {
+                    if flow.cancelled {
+                        session.pending = Some(Pending::Client(flow));
+                        return Vec::new();
+                    }
+                    flow.cancelled = true;
+                    let id = flow.prompt.clone();
+                    session.pending = Some(Pending::Client(flow));
+                    return vec![result(id, json!({"stopReason":"cancelled"}))];
+                }
                 return vec![result(
                     pending.into_prompt_id(),
                     json!({"stopReason":"cancelled"}),
@@ -79,6 +96,7 @@ impl Agent {
                 return vec![error(id, -32602, "Fixture supports ACP v1 only")];
             }
             self.initialized = true;
+            self.client_tools = params["clientCapabilities"].clone();
             return vec![result(
                 id,
                 json!({
@@ -131,6 +149,25 @@ impl Agent {
         let Some(sid) = params["sessionId"].as_str() else {
             return vec![error(id, -32602, "Missing fixture session")];
         };
+        if method == "session/load"
+            && sid == "fixture-recovery"
+            && !self.sessions.contains_key(sid)
+            && self.sessions.len() < MAX_SESSIONS
+            && let Some(cwd) = self.replay_cwd.as_ref()
+            && params["cwd"].as_str() == Some(cwd.as_str())
+        {
+            // A fixed prerecorded session lets the host test reconnect/replay.
+            self.sessions.insert(
+                sid.to_owned(),
+                Session {
+                    cwd: cwd.clone(),
+                    mode: "code".into(),
+                    effort: "high".into(),
+                    last_reply: Some("Recovered fixture transcript.".into()),
+                    pending: None,
+                },
+            );
+        }
         let Some(session) = self.sessions.get_mut(sid) else {
             return vec![error(id, -32602, "Unknown fixture session")];
         };
@@ -203,6 +240,60 @@ impl Agent {
                                 "options":[{"optionId":"fixture-allow","name":"Allow once","kind":"allow_once"},
                                            {"optionId":"fixture-deny","name":"Deny once","kind":"reject_once"}]}
                             }),
+                        ]
+                    }
+                    "fixture:fs" | "fixture:terminal" | "fixture:terminal-kill" => {
+                        let operation = match scenario {
+                            "fixture:fs" => Operation::File,
+                            "fixture:terminal-kill" => Operation::KillTerminal,
+                            _ => Operation::Terminal,
+                        };
+                        let advertised = if matches!(operation, Operation::File) {
+                            self.client_tools["fs"]["readTextFile"] == true
+                                && self.client_tools["fs"]["writeTextFile"] == true
+                        } else {
+                            self.client_tools["terminal"] == true
+                        };
+                        if !advertised
+                            || self.client_workdir.as_deref() != Some(session.cwd.as_str())
+                            || !std::path::Path::new(&session.cwd).is_absolute()
+                        {
+                            return vec![error(
+                                id,
+                                -32000,
+                                "Client tools require advertised capabilities and an explicitly selected fixture directory",
+                            )];
+                        }
+                        self.next_request += 1;
+                        let (flow, request) = ClientFlow::start(
+                            operation,
+                            &session.cwd,
+                            id,
+                            tool_id.clone(),
+                            self.next_request,
+                            sid,
+                        );
+                        session.pending = Some(Pending::Client(flow));
+                        vec![tool(sid, &tool_id, "in_progress"), request]
+                    }
+                    "fixture:parallel-tools" => {
+                        self.next_tool += 1;
+                        let other = format!("fixture-tool-{}", self.next_tool);
+                        vec![
+                            tool(sid, &tool_id, "pending"),
+                            tool(sid, &other, "in_progress"),
+                            update(
+                                sid,
+                                json!({"sessionUpdate":"tool_call_update","toolCallId":tool_id,"status":"in_progress"}),
+                            ),
+                            tool(sid, &other, "failed"),
+                            tool(sid, &tool_id, "completed"),
+                            chunk(
+                                sid,
+                                "agent_message_chunk",
+                                "Fixture settled two independent tools.",
+                            ),
+                            done(id),
                         ]
                     }
                     "fixture:rpc-error" => vec![error(id, -32000, "Synthetic agent error")],
@@ -288,15 +379,42 @@ impl Agent {
         }
     }
 
-    fn permission_result(&mut self, packet: &Value) -> Vec<Value> {
+    fn client_result(&mut self, packet: &Value) -> Vec<Value> {
         let Some(request) = packet["id"].as_u64() else {
             return Vec::new();
         };
-        let Some((sid, session)) = self.sessions.iter_mut().find(|(_, s)| {
-            matches!(s.pending, Some(Pending::Permission { request: r, .. }) if request == r)
+        let Some((sid, session)) = self.sessions.iter_mut().find(|(_, s)| match &s.pending {
+            Some(Pending::Permission { request: r, .. }) => request == *r,
+            Some(Pending::Client(flow)) => request == flow.request,
+            _ => false,
         }) else {
             return Vec::new();
         };
+        if let Some(Pending::Client(flow)) = session.pending.as_mut() {
+            self.next_request += 1;
+            match flow.advance(sid, self.next_request, packet) {
+                Ok(next) => return vec![next],
+                Err(passed) => {
+                    let Some(Pending::Client(flow)) = session.pending.take() else {
+                        return Vec::new();
+                    };
+                    if flow.cancelled {
+                        return Vec::new();
+                    }
+                    let (status, text) = if passed {
+                        ("completed", "Fixture client operation succeeded.")
+                    } else {
+                        ("failed", "Fixture client operation was denied or failed.")
+                    };
+                    session.last_reply = Some(text.into());
+                    return vec![
+                        tool(sid, &flow.tool_id, status),
+                        chunk(sid, "agent_message_chunk", text),
+                        done(flow.prompt),
+                    ];
+                }
+            }
+        }
         let Some(Pending::Permission {
             prompt, tool_id, ..
         }) = session.pending.take()
@@ -354,7 +472,7 @@ fn chunk(sid: &str, kind: &str, text: &str) -> Value {
 fn tool(sid: &str, tool_id: &str, status: &str) -> Value {
     let mut event =
         json!({"sessionUpdate":"tool_call_update","toolCallId":tool_id,"status":status});
-    if status == "in_progress" {
+    if matches!(status, "in_progress" | "pending") {
         event["sessionUpdate"] = "tool_call".into();
         event["title"] = "Fixture tool".into();
         event["kind"] = "execute".into();
@@ -368,7 +486,11 @@ fn tool(sid: &str, tool_id: &str, status: &str) -> Value {
 }
 fn run(input: impl BufRead, mut output: impl Write, pace: Duration) -> io::Result<()> {
     let mut input = input;
-    let mut agent = Agent::default();
+    let mut agent = Agent {
+        client_workdir: std::env::var("SOULSTEADS_FIXTURE_CLIENT_WORKDIR").ok(),
+        replay_cwd: std::env::var("SOULSTEADS_FIXTURE_REPLAY_CWD").ok(),
+        ..Agent::default()
+    };
     let mut line = Vec::new();
     loop {
         line.clear();

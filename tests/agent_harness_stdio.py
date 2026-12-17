@@ -2,16 +2,22 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
 import threading
+import tempfile
 
 
-def check(binary):
+def check(binary, cwd=None):
     messages = queue.Queue()
     with subprocess.Popen(
         [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env={**os.environ, **({
+            "SOULSTEADS_FIXTURE_CLIENT_WORKDIR": cwd,
+            "SOULSTEADS_FIXTURE_REPLAY_CWD": cwd,
+        } if cwd else {})},
     ) as child:
         def drain():
             for line in child.stdout:
@@ -52,8 +58,67 @@ def check(binary):
             return packet["params"]["update"]
 
         try:
-            send("initialize", 1, params={"protocolVersion": 1})
+            send("initialize", 1, params={"protocolVersion": 1, "clientCapabilities": {
+                "fs": {"readTextFile": True, "writeTextFile": True}, "terminal": True,
+            }})
             assert recv()["result"]["protocolVersion"] == 1
+            if cwd:
+                send("session/load", 60, params={"sessionId":"fixture-recovery","cwd":cwd,"mcpServers":[]})
+                events, restored = until(60)
+                assert update(events[0])["content"]["text"] == "Recovered fixture transcript."
+                assert restored["result"]["configOptions"][0]["currentValue"] == "high"
+                send("session/load", 61, params={"sessionId":"fixture-recovery","cwd":"/wrong","mcpServers":[]})
+                assert recv()["error"]["code"] == -32602
+                send("session/new", 62, params={"cwd":cwd,"mcpServers":[]})
+                sid = recv()["result"]["sessionId"]
+
+                def reply_to_request(method, result):
+                    message = recv()
+                    assert message["method"] == method
+                    assert message["params"]["sessionId"] == sid
+                    send(id=message["id"], result=result)
+                    return message["params"]
+
+                prompt(63,sid,"fixture:fs")
+                assert update(recv())["status"] == "in_progress"
+                target = Path(cwd) / "soulsteads-fixture-output.txt"
+                params = reply_to_request("fs/write_text_file",{})
+                assert Path(params["path"]) == target
+                assert Path(reply_to_request("fs/read_text_file",{"content":params["content"]})["path"]) == target
+                events, end = until(63)
+                assert update(events[0])["status"] == "completed"
+                assert not target.exists(), "fixture must not touch the real filesystem"
+
+                for req, scenario, action in [(64, "fixture:terminal", "output"), (65, "fixture:terminal-kill", "kill")]:
+                    prompt(req,sid,scenario)
+                    assert update(recv())["status"] == "in_progress"
+                    params = reply_to_request("terminal/create",{"terminalId":"disposable-fixture"})
+                    assert params["command"] == "printf" and params["cwd"] == cwd
+                    assert params["outputByteLimit"] == 1024
+                    assert reply_to_request("terminal/"+action, {"output":"synthetic","truncated":False} if action=="output" else {})["terminalId"] == "disposable-fixture"
+                    assert reply_to_request("terminal/wait_for_exit",{"exitCode":0})["terminalId"] == "disposable-fixture"
+                    assert reply_to_request("terminal/release",{})["terminalId"] == "disposable-fixture"
+                    events, end = until(req)
+                    assert update(events[0])["status"] == "completed"
+
+                prompt(66, sid, "fixture:terminal")
+                assert update(recv())["status"] == "in_progress"
+                late = recv()
+                assert late["method"] == "terminal/create"
+                send("session/cancel", params={"sessionId":sid})
+                assert recv()["result"]["stopReason"] == "cancelled"
+                send(id=late["id"], result={"terminalId":"late-fixture"})
+                assert reply_to_request("terminal/release",{})["terminalId"] == "late-fixture"
+                prompt(67, sid, "fixture:parallel-tools")
+                events, end = until(67)
+                rows = [update(x) for x in events[:5]]
+                assert [x["status"] for x in rows] == ["pending","in_progress","in_progress","failed","completed"]
+                assert rows[0]["toolCallId"] == rows[2]["toolCallId"] == rows[4]["toolCallId"]
+                assert rows[1]["toolCallId"] == rows[3]["toolCallId"] != rows[0]["toolCallId"]
+                child.stdin.close()
+                assert child.wait(timeout=5) == 0
+                return
+
             for index, cwd in enumerate(["/fixture/one", "/fixture/two"], 2):
                 send("session/new", index, params={"cwd": cwd, "mcpServers": []})
                 assert recv()["result"]["sessionId"] == f"fixture-{index - 1}"
@@ -114,6 +179,8 @@ def check(binary):
             prompt(14, "fixture-1", "fixture:long")
             events, end = until(14)
             assert len(update(events[0])["content"]["text"]) > 4000
+            prompt(17, "fixture-1", "fixture:fs")
+            assert recv()["error"]["code"] == -32000  # capability alone is not permission
             prompt(15, "fixture-1", "fixture:rpc-error")
             assert recv()["error"]["code"] == -32000
             prompt(16, "fixture-1", "fixture:disconnect")
@@ -129,4 +196,9 @@ def check(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("agent", type=Path)
-    check(parser.parse_args().agent.resolve(strict=True))
+    agent = parser.parse_args().agent.resolve(strict=True)
+    check(agent)
+    with tempfile.TemporaryDirectory(prefix="soulsteads-fixture-") as cwd:
+        check(agent, cwd)
+        check(agent, cwd)  # fresh process replays the same opt-in recovery fixture
+    print("Client-tool negotiation, no real I/O, terminal cleanup and restart replay passed.")
