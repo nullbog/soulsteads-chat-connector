@@ -171,3 +171,82 @@ composer.addEventListener("submit", async event => {
 });
 refresh();
 setInterval(refresh, 400);
+
+const scenarioForm = document.getElementById("scenario-form");
+const scenarioPicker = document.getElementById("scenario");
+const scenarioButton = scenarioForm.querySelector("button");
+const scenarioStatus = document.getElementById("scenario-status");
+const scenarioChecks = document.getElementById("scenario-checks");
+const scenarioError = document.getElementById("scenario-error");
+let scenarioLoading = false;
+let scenarioPosting = false;
+let lastReport = "";
+let expectedReport = "";
+
+async function refreshScenario() {
+  if (scenarioLoading || scenarioPosting) return;
+  scenarioLoading = true;
+  try {
+    const response = await fetch("/api/scenario", {
+      cache: "no-store", signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return;
+    const report = await response.json();
+    if (!report || scenarioPosting || (expectedReport && report.id !== expectedReport)) return;
+    expectedReport = "";
+    const key = JSON.stringify(report);
+    if (key === lastReport) return;
+    lastReport = key;
+    const names = {queued: "Queued", running: "Running", passed: "Passed", failed: "Failed"};
+    const busy = report.status === "queued" || report.status === "running";
+    scenarioButton.disabled = busy;
+    scenarioStatus.textContent = names[report.status] + " · " + report.label;
+    scenarioChecks.replaceChildren();
+    for (const check of report.checks) {
+      const item = document.createElement("li");
+      item.textContent = (check.passed ? "Passed: " : "Failed: ") + check.label;
+      scenarioChecks.append(item);
+    }
+    scenarioChecks.hidden = !report.checks.length;
+  } catch {
+    // A subsequent poll can reconcile transient transport errors.
+  } finally {
+    scenarioLoading = false;
+  }
+}
+
+scenarioForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (scenarioButton.disabled) return;
+  scenarioButton.disabled = true;
+  scenarioPosting = true;
+  scenarioError.hidden = true;
+  try {
+    const response = await fetch("/api/scenario", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({scenario: scenarioPicker.value}),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) {
+      scenarioError.textContent = "Could not queue the scenario.";
+      scenarioError.hidden = false;
+      scenarioButton.disabled = false;
+      return;
+    }
+    const accepted = await response.json();
+    expectedReport = accepted.message_id;
+    scenarioStatus.textContent = "Queued…";
+    scenarioChecks.replaceChildren();
+    scenarioChecks.hidden = true;
+  } catch {
+    scenarioError.textContent = "Submission is uncertain. Check the run status before trying again.";
+    scenarioError.hidden = false;
+    scenarioButton.disabled = false;
+  } finally {
+    scenarioPosting = false;
+    refreshScenario();
+  }
+});
+refreshScenario();
+setInterval(refreshScenario, 400);

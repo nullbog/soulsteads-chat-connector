@@ -104,6 +104,39 @@ with subprocess.Popen([binary], env=env, stderr=subprocess.PIPE, text=True, star
                 assert not errors
                 print(f"{width}x{height}: typing, in-place tool status with hidden input/output, formatted single reply, literal inbound text, refresh, layout, and image and binary file upload/download passed",flush=True)
                 ctx.close()
+            # Use the same browser and the real provider, but keep scenario runs
+            # separate from the earlier chat/attachment row-count assertions.
+            cases = (
+                ("happy", "Formatting", "Fixture complete."),
+                ("parallel", "Parallel tools", "Fixture settled two independent tools."),
+                ("tool_failed", "Failed tool", "Fixture tool failed."),
+                ("long", "Long streaming reply", "Fixture Markdown"),
+                ("rpc_error", "Agent RPC error", None),
+                ("disconnect", "Agent disconnect", None),
+            )
+            for width, height in [(390, 780), (1280, 720)]:
+                ctx = browser.new_context(viewport={"width": width, "height": height})
+                p = ctx.new_page()
+                errors = []
+                p.on("pageerror", lambda error: errors.append(str(error)))
+                p.goto(base)
+                button = p.get_by_role("button", name="Run scenario")
+                status = p.locator("#scenario-status")
+                evidence = p.get_by_role("list", name="Scenario evidence")
+                for value, title, reply in cases:
+                    p.get_by_label("Scenario", exact=True).select_option(value)
+                    button.click()
+                    expect(status).to_have_text(f"Passed · {title}", timeout=15000)
+                    expect(evidence).to_contain_text("Passed: Typing appeared on the provider")
+                    if reply:
+                        expect(evidence).to_contain_text("Passed: Fixture completion and reply matched")
+                        expect(p.get_by_text(reply, exact=value != "long").first).to_be_visible()
+                    else:
+                        expect(evidence).to_contain_text("Passed: The expected ACP fault ended")
+                    assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                assert not errors
+                ctx.close()
+                print(f"{width}x{height}: six ACP fixture scenarios passed through web provider", flush=True)
             browser.close()
     finally:
         if proc.poll() is None:

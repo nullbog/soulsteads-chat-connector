@@ -1,5 +1,6 @@
+use super::bench::{Bench, Report, Scenario};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -21,7 +22,11 @@ struct Guard {
 }
 
 // Test-only harness around the public provider API. Not a deployment entry point.
-pub(super) fn loopback_router(chat: &WebChat, bound: SocketAddr) -> Result<Router, Error> {
+pub(super) fn loopback_router(
+    chat: &WebChat,
+    bound: SocketAddr,
+    bench: Bench,
+) -> Result<Router, Error> {
     if !bound.ip().is_loopback() || bound.port() == 0 {
         return Err(Error::Configuration);
     }
@@ -44,8 +49,33 @@ pub(super) fn loopback_router(chat: &WebChat, bound: SocketAddr) -> Result<Route
         )
         .route("/api/attachments/{row_id}", get(download))
         .route("/api/events", get(events))
+        .route("/api/scenario", get(scenario_report).post(start_scenario))
+        .layer(Extension(bench))
         .with_state(chat.clone())
         .layer(middleware::from_fn_with_state(guard, guard_request)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScenarioInput {
+    scenario: Scenario,
+}
+
+async fn scenario_report(
+    Extension(bench): Extension<Bench>,
+) -> Result<Json<Option<Report>>, StatusCode> {
+    bench
+        .latest()
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn start_scenario(
+    State(chat): State<WebChat>,
+    Extension(bench): Extension<Bench>,
+    Json(input): Json<ScenarioInput>,
+) -> Response {
+    submit_result(bench.start(&chat, input.scenario))
 }
 
 fn exactly_one(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
@@ -258,8 +288,8 @@ mod tests {
         let (chat, mut inbox) = WebChat::new("browser-fixture").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(loopback_router(&chat, "0.0.0.0:8789".parse().unwrap()).is_err());
-        let app = loopback_router(&chat, addr).unwrap();
+        assert!(loopback_router(&chat, "0.0.0.0:8789".parse().unwrap(), Bench::default()).is_err());
+        let app = loopback_router(&chat, addr, Bench::default()).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let root = request(
@@ -351,7 +381,7 @@ mod tests {
         let (chat, mut inbox) = WebChat::new("room").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = loopback_router(&chat, addr).unwrap();
+        let app = loopback_router(&chat, addr, Bench::default()).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let boundary = "fixture-boundary";
         let encoded = format!(

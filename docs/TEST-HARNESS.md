@@ -51,3 +51,17 @@ Typing indicators, permissions granted by room, retries, and conversation
 recovery are behaviors of the test host, not simulated successes. This is
 not an emulator of Pi, Codex, OpenCode, or Claude Code internals, or a substitute
 for testing official chat clients.
+
+## Browser test bench
+
+The development-only WebChat fixture has a scenario picker, transcript, and
+outcome checks. It drives the same deterministic agent engine in process.
+This runs the actual WebChat provider; it does not replace the stdio smoke
+test or connect to a third-party chat app.
+
+```sh
+cargo run --locked --features web --example web_provider_fixture
+```
+
+Use the printed loopback URL. See [client-fidelity testing](testing/client-fidelity.md)
+for which checks need a real app and which belong in fast CI.

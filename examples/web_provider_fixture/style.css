@@ -18,3 +18,9 @@ button { padding: .45rem .9rem; font: inherit; }
 #remove-file { margin-right: .4rem; }
 .attachment { display: inline-block; margin-top: .35rem; overflow-wrap: anywhere; }
 small { font-weight: normal; }
+
+#scenario-panel { border: 1px solid GrayText; border-radius: .5rem; margin: 1rem 0; padding: .8rem; }
+#scenario-heading { margin: 0 0 .6rem; font-size: 1.25rem; }
+#scenario-form select { font: inherit; max-width: 100%; padding: .45rem .6rem; margin: .25rem .25rem .25rem 0; }
+#scenario-status { margin: .35rem 0; font-weight: 650; }
+#scenario-checks { margin: .25rem 0; padding-inline-start: 1.35rem; }
