@@ -8,9 +8,10 @@ Agent Messaging or ACP.
 |---|---|---|
 | `telegram` | Poll ordinary Bot API messages | Reply to the original message, in its forum topic when present |
 | `slack` | Verify and decode signed Events API requests you receive | Reply in the original Slack thread, or start a thread on a top-level message |
+| `discord` | Read bot text events over the Discord Gateway | Reply to the original message, using its exact channel or thread |
 
 Enable only the provider features you use. This is a source preview; it is not
-published to crates.io. Discord, WhatsApp, Mattermost, Matrix, media, slash
+published to crates.io. WhatsApp, Mattermost, Matrix, media, slash
 commands, and provider-native formatting aren't implemented yet.
 
 ## Try Telegram locally
@@ -52,7 +53,27 @@ before sending a reply, and suppresses duplicate events in memory. For
 production, use durable queues and deduplication instead of this example's
 bounded in-memory state.
 
-Both providers expose the same `Message` and `Reply` interface. The sealed
+## Try Discord locally
+
+Use a dedicated test bot and allow messages from one user:
+
+```sh
+cargo run --locked --features discord --example discord
+```
+
+Set `DISCORD_BOT_TOKEN`, `DISCORD_BOT_USER_ID` (the bot's own Discord ID),
+and `DISCORD_ALLOWED_USER_ID` privately. Send the bot a direct `ping`; the
+example replies `pong` only to that user. It uses Discord's outbound Gateway
+connection and needs no public webhook. See the [Discord Gateway guide](https://docs.discord.com/developers/events/gateway).
+
+For messages in servers, explicitly choose `discord::Scope::DirectAndGuildMessages`,
+enable the Message Content intent in the Discord Developer Portal, and grant
+the bot access to the channels and threads it should use. The crate keeps
+heartbeats running even while your handler works. If the connection is lost
+or the bounded queue fills, the stream reports an error. The caller owns
+reconnect backoff; this preview does not resume, shard, or backfill events.
+
+All providers expose the same `Message` and `Reply` interface. The sealed
 reply destination can't be replaced with a room name or URL from the incoming
 text. A `Receipt` means the platform accepted the API call, not that a person
 read the message.
@@ -66,13 +87,14 @@ You own sender/room admission, durable event deduplication and cursors, app
 hosting, and any agent behavior. A valid Slack signature tells you where the
 request came from, not what the author may do. A failed network request can
 leave the delivery outcome unknown; the crate won't silently retry it or send
-text to a different thread. Replies are plain text, reject oversized input, and
-don't enable link previews.
+text to a different thread. Replies send text rather than rich blocks, reject oversized input, and don't
+enable link previews. Discord may still render Markdown in that text; its
+reply and message mention notifications are disabled.
 
-`cargo test --locked --all-features --all-targets` exercises both providers
-against local HTTP fixtures, including real request bodies and routing, a
-signed Slack event, invalid or stale signatures, and Telegram cursor and
-rate-limit behavior. These are not official-client rendering or live-account
-tests.
+`cargo test --locked --all-features --all-targets` exercises the providers
+against local HTTP and WebSocket fixtures. This includes signed Slack events,
+Telegram cursor and rate-limit behavior, and Discord Gateway heartbeats,
+sender filtering, exact reply routing, and mention suppression. These are not
+official-client rendering or live-account tests.
 
 Licensed under [Apache-2.0](LICENSE).
