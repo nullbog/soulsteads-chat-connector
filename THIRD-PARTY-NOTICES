@@ -5,7 +5,7 @@ closures, and the web developer examples with their build dependencies
 on Linux and macOS x86-64 and ARM64. The provider SDK and the local web
 examples use separate dependency selections as listed below.
 
-Cargo.toml SHA-256: d8e5f904fbc0a3178a63f80a5ab6725e12f589a305a174c972ac201ef75a6d38
+Cargo.toml SHA-256: 6e71c8ba379ec28c0712d5606d1f0646a855fc5bbe0789425388d19409ab932d
 Cargo.lock SHA-256: 48b61c02c397dcaa46bf5982ac9c9fc9489902f2458714275bb56a17aa9eb12b
 Distinct crates across the selected builds: 134
 
